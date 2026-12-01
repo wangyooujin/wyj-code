@@ -3235,27 +3235,28 @@ fn draw_chat(f: &mut Frame, state: &mut AppState, area: Rect) {
         state.chat_scroll = state.chat_scroll.min(max_scroll);
     }
 
-    // 逻辑高度认为「装得下」时，用与绘制相同的 `Paragraph`+`WordWrapper` 核实。
-    // `logical_line_height` 的 `Line::width` 快路径一旦低估，会出现 max_scroll=0、
-    // 尾部被裁、滚轮也无法下滚——最大化窗口最容易中招。此时内容短，全量
-    // `line_count` 可接受；长历史本来就不会进这条（max_scroll > 0）。
+    // 短内容（tasklist 会话常见）一律用与绘制相同的 `Paragraph`+`WordWrapper` 实测。
+    // `logical_line_height` 快路径一旦低估：高视口会走贴底并把尾部任务裁掉，且
+    // `max_scroll=0` 滚不动；略溢出时滚距也会偏小。阈值外的长历史仍走下方切片路径。
     // 欢迎页例外：自带 `TOP_BLANK_LINES`，再贴底会把整页压到窗口下半部。
-    if max_scroll == 0 && !should_show_welcome(state) && area.height > 0 && !lines.is_empty() {
+    let short_content_cap = (area.height as usize).saturating_mul(4).max(128);
+    let short_content = total_height <= short_content_cap;
+    if short_content && !should_show_welcome(state) && area.height > 0 && !lines.is_empty() {
         let measured = Paragraph::new(Text::from(lines.clone()))
             .wrap(Wrap { trim: false })
             .line_count(area.width.max(1))
             .max(1);
-        if measured > area.height as usize {
-            // false-fit：抬高滚动上限，整段交给 Paragraph::scroll（内容短，安全）。
-            content_height = area.height as usize;
-            max_scroll = measured - content_height;
-            state.chat_view_height = content_height;
-            state.chat_max_scroll = max_scroll;
-            if state.chat_follow_tail {
-                state.chat_scroll = max_scroll;
-            } else {
-                state.chat_scroll = state.chat_scroll.min(max_scroll);
-            }
+        content_height = measured.min(area.height as usize).max(1);
+        max_scroll = measured.saturating_sub(area.height as usize);
+        state.chat_view_height = content_height;
+        state.chat_max_scroll = max_scroll;
+        if state.chat_follow_tail {
+            state.chat_scroll = max_scroll;
+        } else {
+            state.chat_scroll = state.chat_scroll.min(max_scroll);
+        }
+        if max_scroll > 0 {
+            // 实测溢出：整段交给 Paragraph::scroll（内容仍在短阈值内，安全）。
             let para = Paragraph::new(Text::from(lines))
                 .wrap(Wrap { trim: false })
                 .scroll((state.chat_scroll.min(u16::MAX as usize) as u16, 0));
@@ -3268,7 +3269,7 @@ fn draw_chat(f: &mut Frame, state: &mut AppState, area: Rect) {
             draw_unseen_messages_hint(f, state, area);
             return;
         }
-        // 真的装得下：顶部垫空行贴底。用未 cap 的 measured，避免把溢出糊成 pad=0。
+        // 真的装得下：顶部垫空行贴底。
         let pad = area.height.saturating_sub(measured as u16);
         let mut display = lines;
         if pad > 0 {
@@ -9058,6 +9059,78 @@ mod chat_viewport_tests {
         assert!(
             text.contains(&format!("UNIQUE_TASK_{N}_MARKER")),
             "贴底时应看到最后一条任务:\n{text}"
+        );
+    }
+
+    /// 带展开步骤的任务列表：高视口必须露出全部任务；矮视口若有缺失，
+    /// 只能来自顶部且 `chat_max_scroll > 0`（短内容走 Paragraph 实测路径）。
+    #[test]
+    fn tall_viewport_shows_todos_with_expanded_steps() {
+        use crate::app::TodoExecutionEntry;
+
+        let mut state = make_state();
+        state.welcome_frozen = true;
+        state.todo_panel_expanded = true;
+        state.chat_follow_tail = true;
+        state.messages.push(message(MessageRole::User, "do things"));
+        const N: usize = 8;
+        state.current_todos = Some(
+            (1..=N)
+                .map(|i| wyj_tools::todo::TodoItem {
+                    id: format!("t{i}"),
+                    content: format!("UNIQUE_TASK_{i}_MARKER"),
+                    status: if i <= 2 {
+                        wyj_tools::todo::TodoStatus::Completed
+                    } else if i == 3 {
+                        wyj_tools::todo::TodoStatus::InProgress
+                    } else {
+                        wyj_tools::todo::TodoStatus::Pending
+                    },
+                    active_form: None,
+                })
+                .collect(),
+        );
+        let notes: Vec<_> = (0..12)
+            .map(|s| TodoExecutionEntry::Note(format!("STEP_{s}_MARKER step {s}")))
+            .collect();
+        state.todo_execution_logs.insert("t3".into(), notes);
+        state.todo_steps_expanded.insert("t3".into());
+
+        let tall = render_to_text(|f| draw(f, &mut state, &InputBox::new()), 100, 80);
+        for i in 1..=N {
+            assert!(
+                tall.contains(&format!("UNIQUE_TASK_{i}_MARKER")),
+                "高视口应看到任务 {i}，实际:\n{tall}"
+            );
+        }
+        for s in 0..12 {
+            assert!(
+                tall.contains(&format!("STEP_{s}_MARKER")),
+                "高视口应看到步骤 {s}，实际:\n{tall}"
+            );
+        }
+
+        let short = render_to_text(|f| draw(f, &mut state, &InputBox::new()), 100, 28);
+        let missing: Vec<usize> = (1..=N)
+            .filter(|i| !short.contains(&format!("UNIQUE_TASK_{i}_MARKER")))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        assert!(
+            state.chat_max_scroll > 0,
+            "矮视口有任务看不见时必须能滚: missing={missing:?}"
+        );
+        let first_visible = (1..=N)
+            .find(|i| !missing.contains(i))
+            .expect("至少一条可见");
+        assert!(
+            missing.iter().all(|&i| i < first_visible),
+            "follow_tail 时缺失应来自顶部，missing={missing:?} first_visible={first_visible}"
+        );
+        assert!(
+            short.contains(&format!("UNIQUE_TASK_{N}_MARKER")),
+            "贴底时应看到最后一条任务:\n{short}"
         );
     }
 
