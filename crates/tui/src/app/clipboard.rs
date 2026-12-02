@@ -305,19 +305,23 @@ pub(crate) struct ScrollbarMetrics {
 }
 
 impl ScrollbarMetrics {
-    /// 落在 `y` 行时滑块顶部应该在的位置（按比例映射，夹进轨道）。
-    pub fn thumb_top_for(&self, y: u16) -> usize {
+    /// 屏幕行在轨道内的相对位置，夹进轨道。
+    pub fn track_row(&self, y: u16) -> usize {
         let track = self.area.height as usize;
         (y.saturating_sub(self.area.y) as usize).min(track.saturating_sub(1))
     }
 
-    /// 滑块顶部 → 滚动偏移。
-    ///
-    /// 滑块可移动的行程是 `轨道长 − 滑块长`，对应偏移行程 `0..=max_scroll`。
-    /// 行程为 0（内容刚好装下或滑块占满轨道）时恒为 0。
+    /// 滑块可移动的行程是 `轨道长 − 滑块长`。
+    pub fn travel(&self) -> usize {
+        (self.area.height as usize).saturating_sub(self.thumb_len)
+    }
+
+    pub fn contains_thumb_row(&self, row: usize) -> bool {
+        (self.thumb_top..self.thumb_top + self.thumb_len).contains(&row)
+    }
+
     pub fn scroll_for_thumb_top(&self, thumb_top: usize) -> usize {
-        let track = self.area.height as usize;
-        let travel = track.saturating_sub(self.thumb_len);
+        let travel = self.travel();
         if travel == 0 || self.max_scroll == 0 {
             return 0;
         }
@@ -327,15 +331,21 @@ impl ScrollbarMetrics {
     }
 }
 
-/// 正在进行的滚动条拖动。
-///
-/// 按下时记下「按下点在滑块内的相对位置」，拖动时按 `y - grab_offset` 换算目标
-/// 偏移。**不能**直接用按下点当滑块中心：滑块有长度，用户往往抓在它中间偏上
-/// 或偏下的位置，用按下点定位会让滑块在第一次拖动时「跳一下」。
+/// 最近一帧最上层的模态浮层。模态层覆盖整屏的输入，即使指针不在可见框内。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelOverlay {
+    None,
+    Blocked,
+    AgentsCatalog,
+}
+
+/// 正在进行的滚动条拖动。按指针相对起点的位移换算，不重新量化起始滚动偏移。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScrollbarDrag {
-    /// 按下点在滑块内的相对位置（0 = 滑块顶部）。
-    pub grab_offset: usize,
+    /// 起拖时的指针屏幕行、滑块顶部和精确滚动位置。
+    pub start_y: u16,
+    pub start_top: usize,
+    pub start_scroll: usize,
     /// 按下时的几何快照；拖动期间不随渲染刷新，保证换算稳定。
     pub metrics: ScrollbarMetrics,
 }

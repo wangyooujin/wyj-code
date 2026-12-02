@@ -114,6 +114,27 @@ pub enum MessageRole {
 /// 主要来源。宽度变化时自动失效。
 pub type RenderCache = std::cell::RefCell<Option<(usize, Vec<ratatui::text::Line<'static>>)>>;
 
+#[derive(Debug, Default)]
+pub(crate) struct ChatLayoutCache {
+    pub(crate) inner: Option<crate::render::ChatLayout>,
+}
+
+impl ChatLayoutCache {
+    pub(crate) fn identified_prefix(&self, state: &AppState) -> usize {
+        self.inner
+            .as_ref()
+            .filter(|layout| {
+                layout.width == state.chat_area.width
+                    && layout.welcome_frozen == state.welcome_frozen
+                    && layout.frozen_up_to == state.frozen_up_to
+                    && layout.output_expanded == state.output_expanded
+                    && layout.locale == wyj_i18n::current_locale()
+            })
+            .filter(|layout| layout.history_len <= state.messages.len())
+            .map_or(0, |layout| state.chat_dynamic_start.min(layout.history_len))
+    }
+}
+
 /// 渲染用消息
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
@@ -2169,6 +2190,8 @@ pub struct AppState {
     /// [`render::chat_content_width`]）。`/cost` 这类需要按宽度排版的命令
     /// 从这里取宽度：拿终端原始宽度会算得比实际可渲染的宽，表格被换行拆散。
     pub chat_content_width: usize,
+    pub(crate) chat_layout: ChatLayoutCache,
+    pub(crate) chat_dynamic_start: usize,
     /// 当前聊天区最大滚动偏移，由渲染层每帧回写。
     pub chat_max_scroll: usize,
     /// 是否跟随最新消息到底部。用户主动上滚后置 false。
@@ -2192,6 +2215,11 @@ pub struct AppState {
     ///
     /// 点选输入框时用它做命中判定；边框、标题栏都不算。
     pub(crate) composer_area: ratatui::layout::Rect,
+    /// 最近一帧中覆盖主内容的浮层及可见详情区。
+    pub(crate) wheel_overlay: WheelOverlay,
+    pub(crate) todo_wheel_area: ratatui::layout::Rect,
+    pub(crate) sub_agent_wheel_area: ratatui::layout::Rect,
+    pub(crate) shell_wheel_area: ratatui::layout::Rect,
     /// 本帧实际渲染的输入框内容（已展开附件/粘贴占位符）。
     ///
     /// 鼠标点击要按**屏幕上看到的位置**定位光标，而占位符展开后宽度与原始
@@ -2622,6 +2650,8 @@ impl AppState {
             chat_scroll: 0,
             chat_view_height: 0,
             chat_content_width: 0,
+            chat_layout: ChatLayoutCache::default(),
+            chat_dynamic_start: 0,
             chat_max_scroll: 0,
             chat_follow_tail: true,
             unseen_messages: false,
@@ -2629,6 +2659,10 @@ impl AppState {
             show_scrollbar: config.ui.scrollbar,
             chat_area: ratatui::layout::Rect::default(),
             composer_area: ratatui::layout::Rect::default(),
+            wheel_overlay: WheelOverlay::None,
+            todo_wheel_area: ratatui::layout::Rect::default(),
+            sub_agent_wheel_area: ratatui::layout::Rect::default(),
+            shell_wheel_area: ratatui::layout::Rect::default(),
             composer_display: InputBox::new(),
             composer_display_map: Vec::new(),
             composer_scroll: 0,
@@ -2840,6 +2874,8 @@ impl AppState {
 
     fn reset_for_new_session(&mut self) {
         self.messages.clear();
+        self.chat_layout.inner = None;
+        self.chat_dynamic_start = 0;
         self.next_message_id = 1;
         self.streaming_buf.clear();
         self.thinking_buf.clear();
@@ -2947,7 +2983,9 @@ impl AppState {
     }
 
     pub fn ensure_message_ids(&mut self) {
-        for msg in &mut self.messages {
+        // 已缓存前缀的 id 都已经补齐；session 替换与插入会先失效布局。
+        let start = self.chat_layout.identified_prefix(self);
+        for msg in &mut self.messages[start..] {
             if msg.id == 0 {
                 msg.id = self.next_message_id;
                 self.next_message_id += 1;
@@ -5227,6 +5265,95 @@ fn refresh_tui_mcp_runtime(
     *shared_agent.write().unwrap() = Arc::new(new_agent);
 }
 
+const WHEEL_BATCH_LIMIT: usize = 32;
+const BACKGROUND_BATCH_LIMIT: usize = 256;
+const INPUT_CHECK_INTERVAL: Duration = Duration::from_millis(8);
+
+fn is_wheel_event(event: &Event) -> bool {
+    matches!(event, Event::Mouse(m) if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown))
+}
+
+fn batch_wheel_events<E>(
+    first: &Event,
+    pending: &mut Option<Event>,
+    mut read_ready: impl FnMut() -> std::result::Result<Option<Event>, E>,
+) -> std::result::Result<usize, E> {
+    let mut count = 1;
+    if is_wheel_event(first) {
+        while count < WHEEL_BATCH_LIMIT {
+            match read_ready()? {
+                Some(next) if next == *first => count += 1,
+                Some(next) => {
+                    *pending = Some(next);
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod wheel_batch_tests {
+    use super::*;
+    use crossterm::event::MouseEvent;
+
+    fn wheel(kind: MouseEventKind, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn wheel_batch_preserves_next_distinct_event_and_its_order() {
+        let up = wheel(MouseEventKind::ScrollUp, 4);
+        for boundary in [
+            wheel(MouseEventKind::ScrollDown, 4),
+            wheel(MouseEventKind::ScrollUp, 5),
+            wheel(MouseEventKind::Down(MouseButton::Left), 4),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Event::Resize(100, 50),
+        ] {
+            let mut events = [up.clone(), boundary.clone(), up.clone()].into_iter();
+            let mut pending = None;
+            let count = batch_wheel_events(&up, &mut pending, || Ok::<_, ()>(events.next()));
+            assert_eq!(count, Ok(2));
+            assert_eq!(pending, Some(boundary));
+            assert_eq!(events.next(), Some(up.clone()));
+        }
+    }
+
+    #[test]
+    fn wheel_batch_is_bounded_and_non_wheel_does_not_peek() {
+        let up = wheel(MouseEventKind::ScrollUp, 4);
+        let mut pending = None;
+        let mut reads = 0;
+        let count = batch_wheel_events(&up, &mut pending, || {
+            reads += 1;
+            Ok::<_, ()>(Some(up.clone()))
+        });
+        assert_eq!(count, Ok(WHEEL_BATCH_LIMIT));
+        assert_eq!(reads, WHEEL_BATCH_LIMIT - 1);
+        assert!(pending.is_none());
+        let count = batch_wheel_events::<()>(&Event::Resize(40, 20), &mut pending, || {
+            panic!("resize is a frame boundary")
+        });
+        assert_eq!(count, Ok(1));
+    }
+}
+
+fn read_ready_terminal_event() -> io::Result<Option<Event>> {
+    if event::poll(Duration::ZERO)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn tui_main(
     terminal: &mut Terminal<HyperlinkBackend<io::Stdout>>,
@@ -5484,12 +5611,22 @@ async fn tui_main(
     // 让下面第一次判断立刻成立（否则首帧被节流挡掉，MCP 工具要等 1 秒才出现）。
     let mut last_external_refresh = Instant::now() - EXTERNAL_REFRESH_INTERVAL;
 
+    let mut frame_dirty = true;
+    let mut input_dirty = false;
+    let mut pending_terminal_event = None;
+    let mut pending_agent_event = None;
+    let mut pending_tool_output = None;
+    let mut pending_sub_event = None;
+    let mut pending_ui_request = None;
+
     loop {
+        frame_dirty |= std::mem::take(&mut input_dirty);
         // Ctrl+C 首次按下超过 3 秒未确认则重置
         if let Some(t) = state.last_ctrl_c {
             if t.elapsed() > Duration::from_secs(3) {
                 state.ctrl_c_pressed = false;
                 state.last_ctrl_c = None;
+                frame_dirty = true;
             }
         }
 
@@ -5500,27 +5637,39 @@ async fn tui_main(
         {
             state.spinner_frame = (state.spinner_frame + 1) % render::SPINNER_FRAMES.len();
             last_spinner_advance = Instant::now();
+            frame_dirty = true;
         }
 
-        terminal.draw(|f| {
-            // 先回写聊天区可用列数：`/cost` 等需要按宽度排版的命令在事件
-            // 分支里读它。必须取自本次真实 frame，而不是启动时探测一次——
-            // 用户中途 resize 时只有这里知道新宽度。
-            state.chat_content_width = render::chat_content_width(f.area().width);
-            render::draw(f, &mut state, &input)
-        })?;
-
-        // 清空 agent 事件队列
-        while let Ok(ev) = agent_rx.try_recv() {
+        // Keep time for terminal input even when the producers stay busy. Sub-agent
+        // Started must not overtake its ToolStart in the parent queue.
+        for _ in 0..BACKGROUND_BATCH_LIMIT {
+            let Some(ev) = pending_agent_event
+                .take()
+                .or_else(|| agent_rx.try_recv().ok())
+            else {
+                break;
+            };
+            frame_dirty = true;
             state.apply_agent_event(ev);
         }
-        while let Ok(chunk) = tool_out_rx.try_recv() {
+        for _ in 0..BACKGROUND_BATCH_LIMIT {
+            let Some(chunk) = pending_tool_output
+                .take()
+                .or_else(|| tool_out_rx.try_recv().ok())
+            else {
+                break;
+            };
+            frame_dirty = true;
             state.apply_tool_output_chunk(chunk);
         }
-
-        // 清空子 Agent 事件队列（在 agent 事件之后排空，保证父 ToolStart 先于 Started 应用）
-        while let Ok(ev) = sub_rx.try_recv() {
-            state.apply_agent_event(AgentEvent::SubAgent(ev));
+        if agent_rx.is_empty() {
+            for _ in 0..BACKGROUND_BATCH_LIMIT {
+                let Some(ev) = pending_sub_event.take().or_else(|| sub_rx.try_recv().ok()) else {
+                    break;
+                };
+                frame_dirty = true;
+                state.apply_agent_event(AgentEvent::SubAgent(ev));
+            }
         }
 
         // `/branch` 的会话切换跑在后台 task 里（见 `run_branch_in_background`），
@@ -5549,12 +5698,18 @@ async fn tui_main(
         // 回合 task 看门狗。必须排在上面两处排空之后：task 正常收尾是「先塞
         // TurnDone/Error 再结束自己」，抢在事件被应用之前判定会把正常收尾
         // 误判成异常终止。
-        state.reap_lost_turn_task();
-
-        // 回合心跳：兜「task 活着但卡住」——reap_lost_turn_task 只认已结束的
-        // task，对 hang 住的 task 无能为力。同样的位置约束：必须排在事件
-        // 排空之后，刚收到的事件不能被本帧立刻判死。
-        state.abort_stalled_turn();
+        // 先观察 task 已结束，再检查队列。反过来会漏掉两次检查之间入队的 TurnDone。
+        if state
+            .current_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+            && agent_rx.is_empty()
+        {
+            frame_dirty |= state.reap_lost_turn_task();
+        }
+        if agent_rx.is_empty() {
+            frame_dirty |= state.abort_stalled_turn();
+        }
 
         // Resource mutations are applied only after the previous Agent turn is
         // no longer active. The current turn keeps its immutable snapshot; the
@@ -5567,6 +5722,7 @@ async fn tui_main(
         // 「配置改完最多 1 秒生效」，远低于人能察觉的阈值。
         if !state.is_thinking && last_external_refresh.elapsed() >= EXTERNAL_REFRESH_INTERVAL {
             last_external_refresh = Instant::now();
+            frame_dirty = true;
             refresh_tui_agent_definitions(
                 &shared_agent_defs,
                 &shared_agent,
@@ -5592,6 +5748,7 @@ async fn tui_main(
             .is_some_and(|h| h.expires_at <= Instant::now())
         {
             state.paste_hint = None;
+            frame_dirty = true;
         }
         // 复制提示同理：它只在状态栏停留一秒半，不留常驻噪音。
         if state
@@ -5600,6 +5757,7 @@ async fn tui_main(
             .is_some_and(|(_, at)| *at <= Instant::now())
         {
             state.selection_notice = None;
+            frame_dirty = true;
         }
 
         // ── 后台任务轮询 ──────────────────────────────────────────────
@@ -5608,7 +5766,10 @@ async fn tui_main(
         // Exited(-1)。若不加守卫，退出那一帧会把每个后台任务都误判为"刚完成"
         // 并触发一次自动唤醒。
         if !state.should_quit {
-            for id in state.poll_shells() {
+            let shell_count = state.shells.len();
+            let exited = state.poll_shells();
+            frame_dirty |= shell_count != state.shells.len() || !exited.is_empty();
+            for id in exited {
                 let Some(s) = state.shells.iter().find(|s| s.id == id) else {
                     continue;
                 };
@@ -5662,6 +5823,7 @@ async fn tui_main(
             let degraded = auto_gate.as_ref().is_some_and(|gate| gate.should_degrade());
             if degraded {
                 auto_degrade_notified = true;
+                frame_dirty = true;
                 if let Some(gate) = auto_gate.as_ref() {
                     gate.disable_classifier();
                 }
@@ -5671,6 +5833,7 @@ async fn tui_main(
             }
         }
 
+        let was_thinking = state.is_thinking;
         // ── 清单未完成 → 自动续跑 ────────────────────────────────────
         // 上一回合是被**推理轮数预算**关闸收尾的，不是模型自己判断做完了。
         // 在 `TurnDone { truncated: true }` 里置位 `todo_resume_pending`，
@@ -5814,6 +5977,10 @@ async fn tui_main(
             state.injector = Some(injector);
         }
 
+        if was_thinking != state.is_thinking {
+            frame_dirty = true;
+        }
+
         // 每轮对话结束后自动保存 session 文件
         if state.save_needed {
             state.save_needed = false;
@@ -5880,50 +6047,74 @@ async fn tui_main(
         }
 
         // 消费 ui_ask 请求，分发为对应 AgentEvent
-        loop {
-            match ui_ask_rx.try_recv() {
-                Ok(UiAskRequest::Questions {
+        for _ in 0..BACKGROUND_BATCH_LIMIT {
+            let request = pending_ui_request
+                .take()
+                .or_else(|| ui_ask_rx.try_recv().ok());
+            let Some(request) = request else { break };
+            frame_dirty = true;
+            match request {
+                UiAskRequest::Questions {
                     questions,
                     response_tx,
-                }) => {
+                } => {
                     state.apply_agent_event(AgentEvent::AskQuestions {
                         questions,
                         response_tx,
                     });
                 }
-                Ok(UiAskRequest::ExitPlanMode { plan, response_tx }) => {
+                UiAskRequest::ExitPlanMode { plan, response_tx } => {
                     state.apply_agent_event(AgentEvent::PlanApprovalRequest { plan, response_tx });
                 }
-                Ok(UiAskRequest::EnterPlanMode {
+                UiAskRequest::EnterPlanMode {
                     reason,
                     response_tx,
-                }) => {
+                } => {
                     state.apply_agent_event(AgentEvent::EnterPlanRequest {
                         reason,
                         response_tx,
                     });
                 }
-                Ok(UiAskRequest::ToolPermission {
+                UiAskRequest::ToolPermission {
                     tool_name,
                     action_summary,
                     response_tx,
-                }) => {
+                } => {
                     state.apply_agent_event(AgentEvent::ToolPermissionRequest {
                         tool_name,
                         action_summary,
                         response_tx,
                     });
                 }
-                Err(_) => break,
             }
         }
 
+        if frame_dirty {
+            terminal.draw(|f| {
+                state.chat_content_width = render::chat_content_width(f.area().width);
+                render::draw(f, &mut state, &input)
+            })?;
+            frame_dirty = false;
+        }
+
         let classified_arrow_key = classified_arrow_keys.pop_front();
-        if classified_arrow_key.is_some() || event::poll(std::time::Duration::from_millis(50))? {
-            let arrow_was_classified = classified_arrow_key.is_some();
-            let ev = match classified_arrow_key {
-                Some(key) => Event::Key(key),
-                None => event::read()?,
+        let arrow_was_classified = classified_arrow_key.is_some();
+        let next_event = if let Some(key) = classified_arrow_key {
+            Some(Event::Key(key))
+        } else if pending_terminal_event.is_some() {
+            pending_terminal_event.take()
+        } else {
+            read_ready_terminal_event()?
+        };
+        if let Some(ev) = next_event {
+            // 不跨方向、位置、按键、点击或 resize 合并；下一条事件使用下一帧几何。
+            let wheel_ticks =
+                batch_wheel_events(&ev, &mut pending_terminal_event, read_ready_terminal_event)?;
+            input_dirty = match &ev {
+                Event::Key(key) => matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat),
+                Event::Mouse(mouse) => !matches!(mouse.kind, MouseEventKind::Moved),
+                Event::FocusGained | Event::Resize(..) | Event::Paste(_) => true,
+                _ => false,
             };
 
             if wheel_routing.distinguishes_synthetic_arrows() && !arrow_was_classified {
@@ -5931,8 +6122,7 @@ async fn tui_main(
                     let routed = ghostty_arrow_router.route(*key);
                     if routed.scroll_lines != 0 {
                         state.scroll_focus_lines(routed.scroll_lines);
-                        ignore_bare_esc_until =
-                            Some(Instant::now() + Duration::from_millis(150));
+                        ignore_bare_esc_until = Some(Instant::now() + Duration::from_millis(150));
                     }
                     match routed.action {
                         ArrowRoutingAction::Pass => {}
@@ -6037,30 +6227,18 @@ async fn tui_main(
                         state.end_selection(&rows);
                         state.frame_rows = rows;
                     }
-                    // 滚轮滚动**不清选区**：选区记了建立时的滚动偏移，渲染与复制
-                    // 时按差量平移，高亮跟着文字走。见 `TextSelection::shifted`。
-                    //
-                    // 指针落在输入框上时滚输入框自己的视口（内容装得下才回落到
-                    // 聊天区），否则滚当前焦点区。
-                    MouseEventKind::ScrollUp => {
-                        ignore_bare_esc_until =
-                            Some(Instant::now() + Duration::from_millis(150));
-                        let on_composer = state
-                            .composer_area
-                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row));
-                        if !(on_composer && state.scroll_composer_lines(-3)) {
-                            state.scroll_focus_lines(-3);
+                    // 滚轮不清选区；命中和边界回退按最近一帧逐 tick 处理。
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        if wheel_routing.distinguishes_synthetic_arrows() {
+                            ignore_bare_esc_until =
+                                Some(Instant::now() + Duration::from_millis(150));
                         }
-                    }
-                    MouseEventKind::ScrollDown => {
-                        ignore_bare_esc_until =
-                            Some(Instant::now() + Duration::from_millis(150));
-                        let on_composer = state
-                            .composer_area
-                            .contains(ratatui::layout::Position::new(mouse.column, mouse.row));
-                        if !(on_composer && state.scroll_composer_lines(3)) {
-                            state.scroll_focus_lines(3);
-                        }
+                        let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                            -3
+                        } else {
+                            3
+                        };
+                        state.scroll_wheel_at(mouse.column, mouse.row, delta, wheel_ticks);
                     }
                     _ => {}
                 },
@@ -6259,6 +6437,8 @@ async fn tui_main(
                                                         &current_session_id,
                                                     );
                                                     state.messages = display_msgs;
+                                                    state.chat_layout.inner = None;
+                                                    state.chat_dynamic_start = 0;
                                                     state.total_input_tokens = file.input_tokens;
                                                     state.total_output_tokens = file.output_tokens;
                                                     state.compact_count = compact_count;
@@ -10709,6 +10889,8 @@ async fn tui_main(
                                                         &current_session_id,
                                                     );
                                                     state.messages = display_msgs;
+                                                    state.chat_layout.inner = None;
+                                                    state.chat_dynamic_start = 0;
                                                     state.total_input_tokens = file.input_tokens;
                                                     state.total_output_tokens = file.output_tokens;
                                                     state.compact_count = compact_count;
@@ -11171,6 +11353,30 @@ async fn tui_main(
 
         if state.should_quit {
             break;
+        }
+        if !input_dirty
+            && pending_terminal_event.is_none()
+            && classified_arrow_keys.is_empty()
+            && pending_sub_event.is_none()
+        {
+            // 后台消息直接唤醒 UI；终端在同一线程非阻塞探测，避免与外部编辑器
+            // 或退出时的输入清理争用 TTY。空闲时不必每次探测都跑维护逻辑。
+            let next_maintenance = tokio::time::Instant::now() + Duration::from_millis(40);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(next_maintenance) => break,
+                    _ = tokio::time::sleep(INPUT_CHECK_INTERVAL) => {
+                        pending_terminal_event = read_ready_terminal_event()?;
+                        if pending_terminal_event.is_some() {
+                            break;
+                        }
+                    }
+                    Some(ev) = agent_rx.recv() => { pending_agent_event = Some(ev); break; }
+                    Some(chunk) = tool_out_rx.recv() => { pending_tool_output = Some(chunk); break; }
+                    Some(ev) = sub_rx.recv() => { pending_sub_event = Some(ev); break; }
+                    Some(req) = ui_ask_rx.recv() => { pending_ui_request = Some(req); break; }
+                }
+            }
         }
     }
 
@@ -12362,12 +12568,7 @@ mod todo_stats_tests {
         let frozen = state.todo_stats.get("a").unwrap().elapsed_secs();
         assert!(frozen > 0.0, "中断前应已累加耗时");
         assert!(
-            state
-                .todo_stats
-                .get("a")
-                .unwrap()
-                .started_at
-                .is_none(),
+            state.todo_stats.get("a").unwrap().started_at.is_none(),
             "中断必须清掉 started_at，否则秒表继续走"
         );
         std::thread::sleep(std::time::Duration::from_millis(15));

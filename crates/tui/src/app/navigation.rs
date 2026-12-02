@@ -208,30 +208,68 @@ impl AppState {
 
     /// 在内容区滚动条上按下：记下抓取位置，开始拖动。
     ///
-    /// `grab_offset` 是按下点在滑块内的相对位置——用户抓在滑块中间时，拖动
-    /// 过程中滑块应该跟着手走而不是跳到按下点。
+    /// 点中滑块时仅捕获拖动；不能把量化到格子的滑块位置反算成正文偏移。
     pub(crate) fn begin_scrollbar_drag(&mut self, y: u16) {
         let Some(metrics) = self.content_scrollbar else {
             return;
         };
-        let thumb_top = metrics.thumb_top_for(y);
+        if metrics.travel() == 0 {
+            return;
+        }
+        let row = metrics.track_row(y);
+        let (start_top, start_scroll) = if metrics.contains_thumb_row(row) {
+            let offset = match metrics.target {
+                ScrollbarTarget::Chat => self.chat_scroll,
+            };
+            (metrics.thumb_top, offset)
+        } else {
+            // 点轨道时先把滑块移到指针附近；后续拖动从这里开始。
+            let top = row
+                .saturating_sub(metrics.thumb_len / 2)
+                .min(metrics.travel());
+            let offset = metrics.scroll_for_thumb_top(top);
+            self.scroll_to(metrics.target, offset);
+            (top, offset)
+        };
         self.scrollbar_drag = Some(ScrollbarDrag {
-            grab_offset: thumb_top.saturating_sub(metrics.thumb_top),
+            start_y: y,
+            start_top,
+            start_scroll,
             metrics,
         });
-        // 点轨道（而非滑块）时先跳过去，符合滚动条的常规预期。
-        self.scroll_to(metrics.target, metrics.scroll_for_thumb_top(thumb_top));
     }
 
-    /// 拖动滚动条：把指针位置换算成滚动偏移。
+    /// 拖动按指针相对按下点的位移换算，保留精确的起始偏移并允许到达两端。
     pub(crate) fn drag_scrollbar(&mut self, y: u16) {
         let Some(drag) = self.scrollbar_drag else {
             return;
         };
-        let pointer = drag.metrics.thumb_top_for(y);
-        let thumb_top = pointer.saturating_sub(drag.grab_offset);
-        let target = drag.metrics.scroll_for_thumb_top(thumb_top);
-        self.scroll_to(drag.metrics.target, target);
+        let dy = i32::from(y) - i32::from(drag.start_y);
+        let travel = drag.metrics.travel();
+        let next_top = (drag.start_top as i32 + dy).clamp(0, travel as i32) as usize;
+        let start = drag.metrics.scroll_for_thumb_top(drag.start_top);
+        let next = drag.metrics.scroll_for_thumb_top(next_top);
+        let target = if dy == 0 {
+            drag.start_scroll
+        } else if next_top == 0 {
+            0
+        } else if next_top == travel {
+            // 若聊天在拖动期间增量追加，拖到底仍恢复实时跟随。
+            match drag.metrics.target {
+                ScrollbarTarget::Chat => self.chat_max_scroll,
+            }
+        } else {
+            drag.start_scroll
+                .saturating_sub(start.saturating_sub(next))
+                .saturating_add(next.saturating_sub(start))
+        };
+        if target
+            != match drag.metrics.target {
+                ScrollbarTarget::Chat => self.chat_scroll,
+            }
+        {
+            self.scroll_to(drag.metrics.target, target);
+        }
     }
 
     /// 松开滚动条。
@@ -256,11 +294,22 @@ impl AppState {
         }
     }
 
-    /// 当前是否有覆盖在聊天区之上的浮层。
-    ///
-    /// 只用于「要不要允许应用内拖选」这一个判断：浮层有自己的选中行与高亮，
-    /// 在里面拖选会把面板边框、提示行一起复制出来，语义混乱。底部常驻面板
-    /// （权限确认、计划批准等）不算——它们不覆盖内容区。
+    /// 与浮层绘制次序一致；不把底部常驻面板当成全屏模态。
+    pub(crate) fn rendered_wheel_overlay(&self) -> WheelOverlay {
+        if self.model_picker.is_some()
+            || self.effort_picker.is_some()
+            || self.extensions_dialog.is_some()
+        {
+            WheelOverlay::Blocked
+        } else if self.agents_dialog.is_some() {
+            WheelOverlay::AgentsCatalog
+        } else if self.has_modal_overlay() {
+            WheelOverlay::Blocked
+        } else {
+            WheelOverlay::None
+        }
+    }
+
     pub(crate) fn has_modal_overlay(&self) -> bool {
         self.session_picker.is_some()
             || self.settings_dialog.is_some()
@@ -527,11 +576,7 @@ impl AppState {
         if delta == 0 || max == 0 {
             return false;
         }
-        let current = if *follow_tail {
-            max
-        } else {
-            (*scroll).min(max)
-        };
+        let current = Self::effective_detail_scroll(*scroll, *follow_tail, max);
         let amount = delta.unsigned_abs().min(u16::MAX as u32) as u16;
         let next = if delta < 0 {
             current.saturating_sub(amount)
@@ -541,6 +586,14 @@ impl AppState {
         *scroll = next;
         *follow_tail = next >= max;
         true
+    }
+
+    fn effective_detail_scroll(scroll: u16, follow_tail: bool, max: u16) -> u16 {
+        if follow_tail {
+            max
+        } else {
+            scroll.min(max)
+        }
     }
 
     /// 选中项变化 / 关闭详情时把子 Agent 详情视图复位成「贴底跟随新事件」。
@@ -655,6 +708,75 @@ impl AppState {
         };
         self.composer_scroll = next;
         next != before
+    }
+
+    /// 按最后一帧命中，而不是按键盘焦点路由。只在命中的局部视口完全不能
+    /// 移动时回退整个 tick；把 tick 合成行数会丢掉到达边界之后的回退。
+    pub(super) fn scroll_wheel_at(&mut self, x: u16, y: u16, delta: i32, ticks: usize) {
+        if delta == 0 {
+            return;
+        }
+        let pos = ratatui::layout::Position::new(x, y);
+        for _ in 0..ticks {
+            match self.wheel_overlay {
+                WheelOverlay::Blocked => return,
+                WheelOverlay::AgentsCatalog => {
+                    if let Some(dialog) = &mut self.agents_dialog {
+                        if dialog.detail_open {
+                            Self::adjust_u16_scroll(&mut dialog.detail_scroll, delta);
+                        } else {
+                            dialog.move_selected(delta);
+                        }
+                    }
+                    continue;
+                }
+                WheelOverlay::None => {}
+            }
+
+            let consumed = if self.todo_wheel_area.contains(pos) {
+                Self::adjust_bounded_u16_scroll(
+                    &mut self.todo_detail_scroll,
+                    delta,
+                    self.todo_detail_max_scroll,
+                );
+                // Todo 详情保持局部浏览，边界不把整个任务移出视口。
+                true
+            } else if self.sub_agent_wheel_area.contains(pos) {
+                let before = Self::effective_detail_scroll(
+                    self.sub_agent_detail_scroll,
+                    self.sub_agent_detail_follow_tail,
+                    self.sub_agent_detail_max_scroll,
+                );
+                Self::scroll_detail_lines(
+                    &mut self.sub_agent_detail_scroll,
+                    &mut self.sub_agent_detail_follow_tail,
+                    self.sub_agent_detail_max_scroll,
+                    delta,
+                ) && before != self.sub_agent_detail_scroll
+            } else if self.shell_wheel_area.contains(pos) {
+                let before = Self::effective_detail_scroll(
+                    self.shell_detail_scroll,
+                    self.shell_detail_follow_tail,
+                    self.shell_detail_max_scroll,
+                );
+                Self::scroll_detail_lines(
+                    &mut self.shell_detail_scroll,
+                    &mut self.shell_detail_follow_tail,
+                    self.shell_detail_max_scroll,
+                    delta,
+                ) && before != self.shell_detail_scroll
+            } else if self.composer_area.contains(pos) {
+                self.scroll_composer_lines(delta)
+            } else if self.chat_area.contains(pos) {
+                false
+            } else {
+                // 边框、状态栏、补全、thinking dock 等都不是正文。
+                return;
+            };
+            if !consumed {
+                self.scroll_chat_lines(delta);
+            }
+        }
     }
 
     pub(super) fn scroll_focus_lines(&mut self, delta: i32) {
@@ -805,5 +927,92 @@ impl AppState {
     pub(super) fn clear_pending_uploads(&mut self) {
         self.pending_attachments.clear();
         self.pending_pastes.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::make_state;
+
+    fn metrics() -> ScrollbarMetrics {
+        ScrollbarMetrics {
+            area: ratatui::layout::Rect::new(79, 1, 1, 20),
+            thumb_top: 4,
+            thumb_len: 4,
+            max_scroll: 100,
+            target: ScrollbarTarget::Chat,
+        }
+    }
+
+    #[test]
+    fn grabbing_thumb_preserves_offset_and_drag_uses_relative_movement() {
+        let mut state = make_state();
+        state.chat_max_scroll = 100;
+        state.chat_scroll = 37;
+        state.chat_follow_tail = false;
+        state.content_scrollbar = Some(metrics());
+        state.begin_scrollbar_drag(5);
+        assert_eq!(state.scrollbar_drag.unwrap().start_scroll, 37);
+        state.drag_scrollbar(7);
+        let expected = 37 + (metrics().scroll_for_thumb_top(6) - metrics().scroll_for_thumb_top(4));
+        assert_eq!(state.chat_scroll, expected);
+        state.drag_scrollbar(5);
+        assert_eq!(state.chat_scroll, 37);
+        state.drag_scrollbar(21);
+        assert_eq!(state.chat_scroll, 100);
+        assert!(state.chat_follow_tail);
+        state.drag_scrollbar(1);
+        assert_eq!(state.chat_scroll, 0);
+        assert!(!state.chat_follow_tail);
+    }
+
+    #[test]
+    fn wheel_routes_by_position_not_focus_and_falls_back_after_boundary() {
+        let mut state = make_state();
+        state.chat_max_scroll = 100;
+        state.chat_scroll = 50;
+        state.chat_follow_tail = false;
+        state.chat_area = ratatui::layout::Rect::new(0, 0, 80, 20);
+        state.composer_area = ratatui::layout::Rect::new(0, 20, 80, 4);
+        state.sub_agent_detail_follow_tail = false;
+        state.ui_focus = UiFocus::Todos;
+        state.scroll_wheel_at(10, 10, -3, 1);
+        assert_eq!(state.chat_scroll, 47);
+        assert_eq!(state.ui_focus, UiFocus::Todos);
+
+        state
+            .composer_display
+            .set_text("one\ntwo\nthree\nfour\nfive\nsix");
+        state.composer_scroll = 2;
+        state.scroll_wheel_at(10, 21, -3, 1);
+        assert_eq!(state.composer_scroll, 0);
+        assert_eq!(state.chat_scroll, 47);
+        state.scroll_wheel_at(10, 21, -3, 2);
+        assert_eq!(state.chat_scroll, 41);
+    }
+
+    #[test]
+    fn wheel_overlay_blocks_and_detail_bounds_fall_back_per_tick() {
+        let mut state = make_state();
+        state.chat_area = ratatui::layout::Rect::new(0, 0, 80, 20);
+        state.chat_max_scroll = 100;
+        state.chat_follow_tail = false;
+        state.chat_scroll = 50;
+        state.wheel_overlay = WheelOverlay::Blocked;
+        state.scroll_wheel_at(1, 1, -3, 2);
+        assert_eq!(state.chat_scroll, 50);
+
+        state.wheel_overlay = WheelOverlay::None;
+        state.sub_agent_wheel_area = ratatui::layout::Rect::new(0, 5, 80, 8);
+        state.sub_agent_detail_max_scroll = 2;
+        state.sub_agent_detail_scroll = 2;
+        state.sub_agent_detail_follow_tail = false;
+        state.chat_scroll = 50;
+        state.scroll_wheel_at(1, 6, -3, 3);
+        assert_eq!(state.chat_scroll, 44);
+        state.scroll_wheel_at(1, 6, 3, 1);
+        assert_eq!(state.sub_agent_detail_scroll, 2);
+        assert!(state.sub_agent_detail_follow_tail);
     }
 }

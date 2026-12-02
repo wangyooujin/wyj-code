@@ -46,9 +46,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{
-        Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
-    },
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 use std::collections::{HashMap, HashSet};
@@ -756,6 +754,10 @@ pub fn draw(f: &mut Frame, state: &mut AppState, input: &InputBox) {
     // 在 draw_chat 里重写；本帧若无 Running 视口则保持 0，避免滚轮吃掉旧值。
     state.sub_agent_detail_max_scroll = 0;
     state.shell_detail_max_scroll = 0;
+    state.todo_wheel_area = Rect::default();
+    state.sub_agent_wheel_area = Rect::default();
+    state.shell_wheel_area = Rect::default();
+    state.wheel_overlay = state.rendered_wheel_overlay();
     // 内容区矩形回写：应用内拖选要知道哪些格子属于正文（见
     // `AppState::capture_frame_rows`）。输入框/状态栏/底部面板一律不算。
     state.chat_area = chunks[0];
@@ -2257,28 +2259,41 @@ fn should_show_welcome(state: &AppState) -> bool {
     !state.welcome_frozen && state.frozen_up_to == 0
 }
 
-/// 构建"待渲染"聊天内容：欢迎页（若适用）+ 完整消息流 + thinking/answer 流式文本。
-/// 主循环永久运行在 `Viewport::Fullscreen`、不再有冻结机制（`state.frozen_up_to`
-/// 永远是 0），因此这里覆盖的是**整个会话历史**，供 [`draw_chat`] 每帧渲染，
-/// 超出可视高度的部分由 `AppState.chat_scroll` 驱动的应用内滚动展示。
+/// 完整消息流参考路径。生产绘制复用同一尾部构建器，但不复制稳定历史。
+#[cfg(test)]
 pub(crate) fn build_pending_chat_lines(
     state: &mut AppState,
     max_content_width: usize,
 ) -> Vec<Line<'static>> {
     state.ensure_message_ids();
-    // 新空会话的欢迎页是消息流顶部的固定头部，真实消息和流式输出都紧接其后。
-    // 会话恢复、切换和 /clear 会显式抑制欢迎页，防止它混进已有历史。
-    let mut lines: Vec<Line<'static>> = vec![];
-    if should_show_welcome(state) {
-        lines.extend(welcome_lines(state, max_content_width));
-    }
-
+    let mut lines = if should_show_welcome(state) {
+        welcome_lines(state, max_content_width)
+    } else {
+        Vec::new()
+    };
     let start = state.frozen_up_to.min(state.messages.len());
-    let mut is_first_user = !state
-        .messages
+    let first_user = !state.messages[..start]
         .iter()
-        .take(start)
-        .any(|m| matches!(m.role, MessageRole::User));
+        .any(|m| m.role == MessageRole::User);
+    lines.extend(build_chat_tail(
+        state,
+        max_content_width,
+        start,
+        first_user,
+        false,
+    ));
+    lines
+}
+
+/// `start` 是稳定前缀之后的消息下标；插入块和流式内容都在这里逐帧生成。
+fn build_chat_tail(
+    state: &mut AppState,
+    max_content_width: usize,
+    start: usize,
+    mut is_first_user: bool,
+    _follows_history: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     // 只保留仍在飞的调用的实时输出：与 `tool_info` 求交集即完成「还在执行」
     // 的判定，无需额外维护 in-flight 集合（两份真相迟早会对不上）。入飞时按
     // `sequence_no` 建索引，渲染侧就能直接按消息序号查表。
@@ -3103,6 +3118,7 @@ fn logical_line_height(line: &Line<'_>, width: u16) -> usize {
 }
 
 /// 物理行偏移 → (起始逻辑行下标, 该逻辑行内已被滚过的物理行数)。
+#[cfg(test)]
 fn locate_scroll_start(heights: &[u16], scroll: usize) -> (usize, usize) {
     let mut acc = 0usize;
     for (idx, height) in heights.iter().enumerate() {
@@ -3169,24 +3185,7 @@ fn draw_scrollbar(
         width: 1,
         height: area.height,
     };
-    // `content_length` 必须是**最大滚动偏移**（ratatui 示例同款），不是
-    // `max_scroll + viewport`。后者会让贴底时滑块停在轨道中部偏下，和输入框
-    // 之间空出一截 track——用户看到的就是「滚不到底」。
-    // `viewport_content_length` 保持默认 0：内部改用轨道高度当视口，贴底时
-    // thumb 才能贴齐轨道下沿。
-    let mut state =
-        ScrollbarState::new(max_scroll).position(position.min(max_scroll));
-    f.render_stateful_widget(
-        Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .thumb_symbol("┃")
-            .track_symbol(Some("│"))
-            .begin_symbol(None)
-            .end_symbol(None)
-            .thumb_style(Theme::dim())
-            .track_style(Theme::border()),
-        track,
-        &mut state,
-    );
+    // 用同一份几何绘制和命中，避免库内部取整与拖动计算不一致。
     // 拖动换算用的几何：滑块长度按「视口 / 总内容」比例；行程 `h - thumb_len`
     // 线性映射到 `0..=max_scroll`，保证 position==max_scroll 时滑块贴底。
     let track_h = track.height as usize;
@@ -3201,29 +3200,221 @@ fn draw_scrollbar(
     } else {
         (pos * travel + max_scroll / 2) / max_scroll
     };
-    Some(crate::app::ScrollbarMetrics {
+    let metrics = crate::app::ScrollbarMetrics {
         area: track,
         thumb_top,
         thumb_len,
         max_scroll,
-        // 默认归属聊天流；子 Agent 详情在调用点用 `for_target` 覆盖。
         target: crate::app::ScrollbarTarget::Chat,
-    })
+    };
+    for y in track.top()..track.bottom() {
+        let thumb = metrics.contains_thumb_row(metrics.track_row(y));
+        let (symbol, style) = if thumb {
+            ("┃", Theme::dim())
+        } else {
+            ("│", Theme::border())
+        };
+        f.buffer_mut()[(track.x, y)]
+            .set_symbol(symbol)
+            .set_style(style);
+    }
+    Some(metrics)
+}
+
+#[derive(Debug)]
+pub(crate) struct ChatLayout {
+    pub(crate) width: u16,
+    pub(crate) history_len: usize,
+    pub(crate) first_user: bool,
+    pub(crate) welcome_frozen: bool,
+    pub(crate) frozen_up_to: usize,
+    pub(crate) output_expanded: bool,
+    pub(crate) locale: String,
+    pub(crate) prefix_key: u64,
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) heights: Vec<usize>,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) total_height: usize,
+}
+
+impl ChatLayout {
+    fn new(width: u16) -> Self {
+        Self {
+            width,
+            history_len: 0,
+            first_user: true,
+            welcome_frozen: false,
+            frozen_up_to: 0,
+            output_expanded: false,
+            locale: String::new(),
+            prefix_key: 0,
+            lines: Vec::new(),
+            heights: Vec::new(),
+            offsets: Vec::new(),
+            total_height: 0,
+        }
+    }
+
+    fn reset(&mut self, width: u16, history_len: usize, state: &AppState) {
+        self.width = width;
+        self.history_len = history_len;
+        self.welcome_frozen = state.welcome_frozen;
+        self.frozen_up_to = state.frozen_up_to;
+        self.output_expanded = state.output_expanded;
+        self.locale = wyj_i18n::current_locale();
+        self.lines.clear();
+        self.heights.clear();
+        self.offsets.clear();
+        self.total_height = 0;
+    }
+
+    fn measure(&mut self, lines: Vec<Line<'static>>) {
+        self.heights = lines
+            .iter()
+            .map(|line| logical_line_height(line, self.width))
+            .collect();
+        self.offsets = Vec::with_capacity(lines.len() + 1);
+        self.offsets.push(0);
+        self.total_height = 0;
+        for height in &self.heights {
+            self.total_height += *height;
+            self.offsets.push(self.total_height);
+        }
+        self.lines = lines;
+    }
+
+    fn locate(&self, scroll: usize) -> (usize, usize) {
+        match self.offsets.binary_search(&scroll) {
+            Ok(index) => (index, 0),
+            Err(index) => (
+                index.saturating_sub(1),
+                scroll - self.offsets[index.saturating_sub(1)],
+            ),
+        }
+    }
+}
+
+fn chat_dynamic_boundary(state: &AppState) -> usize {
+    state
+        .messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User)
+        .map_or(0, |index| index + 1)
+}
+
+fn chat_prefix_key(state: &AppState, end: usize) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for message in &state.messages[..end] {
+        for byte in format!(
+            "{:?}:{:?}:{}:{}:",
+            message.id, message.role, message.is_error, message.content
+        )
+        .bytes()
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn prepare_chat_layout(
+    state: &mut AppState,
+    area_width: u16,
+    cache: &mut Option<ChatLayout>,
+) -> (Vec<Line<'static>>, usize) {
+    let content_width = chat_content_width(area_width);
+    state.ensure_message_ids();
+    let dynamic_start = chat_dynamic_boundary(state);
+    let prefix_key = chat_prefix_key(state, dynamic_start);
+    let locale = wyj_i18n::current_locale();
+    let layout = cache.get_or_insert_with(|| ChatLayout::new(area_width));
+    let needs_rebuild = layout.width != area_width
+        || layout.history_len != dynamic_start
+        || layout.welcome_frozen != state.welcome_frozen
+        || layout.frozen_up_to != state.frozen_up_to
+        || layout.output_expanded != state.output_expanded
+        || layout.locale != locale
+        || layout.prefix_key != prefix_key
+        || state.chat_dynamic_start != dynamic_start;
+    if needs_rebuild {
+        layout.first_user = true;
+        let mut lines = Vec::new();
+        if should_show_welcome(state) {
+            lines.extend(welcome_lines(state, content_width));
+        }
+        lines.extend(render_message_range(
+            MessageRangeRenderArgs {
+                messages: &state.messages,
+                range: 0..dynamic_start,
+                max_content_width: content_width,
+                sub_agents: &state.sub_agents,
+                spinner_frame: state.spinner_frame,
+                output_expanded: state.output_expanded,
+                live_tool_out: &HashMap::new(),
+                activity_density: state.activity_density,
+                activity_groups_expanded: state.activity_groups_expanded,
+                skip_attributed_tools: None,
+                agent_viewports: &HashMap::new(),
+            },
+            &mut layout.first_user,
+        ));
+        layout.reset(area_width, dynamic_start, state);
+        layout.prefix_key = prefix_key;
+        layout.measure(lines);
+    }
+    state.chat_dynamic_start = dynamic_start;
+    let mut lines = layout.lines.clone();
+    let is_first_user = layout.first_user;
+    let stable_lines = lines.len();
+    lines.extend(build_chat_tail(
+        state,
+        content_width,
+        dynamic_start,
+        is_first_user,
+        dynamic_start > 0,
+    ));
+    (lines, stable_lines)
+}
+
+#[cfg(test)]
+fn prepare_state_layout(state: &mut AppState, width: u16) -> (Vec<Line<'static>>, usize) {
+    let mut cache = std::mem::take(&mut state.chat_layout.inner);
+    let prepared = prepare_chat_layout(state, width, &mut cache);
+    state.chat_layout.inner = cache;
+    prepared
 }
 
 fn draw_chat(f: &mut Frame, state: &mut AppState, area: Rect) {
-    let max_content_width = chat_content_width(area.width);
-    let lines = build_pending_chat_lines(state, max_content_width);
-
-    // 高度测量与滚动上限：一次逐行的宽度检查，而不是 `Paragraph::line_count()`。
-    // `line_count` 会对全部历史跑一遍 `WordWrapper`，而 `Paragraph::scroll` 只跳过
-    // **绘制**、不跳过折行——旧实现因此每帧付两趟全历史折行，成本随会话长度线性
-    // 增长。滚轮事件密集时（每个事件一帧）就是用户看到的「滚几下就卡死」。
-    let heights: Vec<u16> = lines
+    let stable_total;
+    let stable_heights;
+    let lines;
+    let stable_lines;
+    {
+        let mut cached = std::mem::take(&mut state.chat_layout.inner);
+        let prepared = prepare_chat_layout(state, area.width, &mut cached);
+        state.chat_layout.inner = cached;
+        lines = prepared.0;
+        stable_lines = prepared.1;
+        let cached = state
+            .chat_layout
+            .inner
+            .as_ref()
+            .expect("chat layout prepared");
+        stable_total = cached.total_height;
+        stable_heights = cached.heights.clone();
+    }
+    // 稳定前缀只测一次，动态尾部（Todo/流式内容）每帧重算并累计到索引。
+    let tail_heights: Vec<usize> = lines[stable_lines..]
         .iter()
-        .map(|line| logical_line_height(line, area.width).min(u16::MAX as usize) as u16)
+        .map(|line| logical_line_height(line, area.width))
         .collect();
-    let total_height: usize = heights.iter().map(|h| *h as usize).sum();
+    let tail_total: usize = tail_heights.iter().sum();
+    let total_height = stable_total + tail_total;
+    let heights: Vec<u16> = stable_heights
+        .iter()
+        .chain(&tail_heights)
+        .map(|height| (*height).min(u16::MAX as usize) as u16)
+        .collect();
 
     let mut content_height = total_height.min(area.height as usize).max(1);
     let mut max_scroll = total_height.saturating_sub(content_height);
@@ -3289,7 +3480,26 @@ fn draw_chat(f: &mut Frame, state: &mut AppState, area: Rect) {
     // 这里按累积高度定位首行，再把 `scroll` 换算成行内偏移。渲染成本从
     // O(全部历史) 降到 O(视口行数)，且 `scroll` 始终小于一屏，不会再在大历史
     // 里撞上 `u16` 上限。欢迎页 / 空内容的 max_scroll==0 也走这里（不贴底）。
-    let (first, intra) = locate_scroll_start(&heights, state.chat_scroll);
+    let (first, intra) = if state.chat_scroll < stable_total {
+        state
+            .chat_layout
+            .inner
+            .as_ref()
+            .expect("chat layout prepared")
+            .locate(state.chat_scroll)
+    } else {
+        let offset = state.chat_scroll - stable_total;
+        let mut acc = 0usize;
+        let mut found = (stable_lines, offset);
+        for (index, height) in tail_heights.iter().enumerate() {
+            if acc + *height > offset {
+                found = (stable_lines + index, offset - acc);
+                break;
+            }
+            acc += *height;
+        }
+        found
+    };
     let visible = visible_chat_lines(lines, &heights, first, intra + area.height as usize);
     let para = Paragraph::new(Text::from(visible))
         .wrap(Wrap { trim: false })
@@ -3704,6 +3914,7 @@ fn draw_shell_panel(f: &mut Frame, state: &mut AppState, area: Rect) {
     let total = para.line_count(dw).min(u16::MAX as usize) as u16;
     let visible_height = detail_area.height;
     let max_scroll = total.saturating_sub(visible_height);
+    state.shell_wheel_area = detail_area;
     state.shell_detail_max_scroll = max_scroll;
     let scroll = resolve_detail_scroll(
         &mut state.shell_detail_scroll,
@@ -8851,6 +9062,52 @@ mod chat_viewport_tests {
     }
 
     #[test]
+    fn layout_cache_reuses_prefix_until_user_boundary_or_style_changes() {
+        let mut state = history_state(200);
+        state
+            .messages
+            .insert(0, message(MessageRole::User, "first turn"));
+        state.frozen_up_to = 120;
+        let (_, stable) = prepare_state_layout(&mut state, 60);
+        assert!(stable > 0);
+        let lines_ptr = state.chat_layout.inner.as_ref().unwrap().lines.as_ptr();
+        let offsets_ptr = state.chat_layout.inner.as_ref().unwrap().offsets.as_ptr();
+        state
+            .messages
+            .push(ChatMessage::system("still same turn".into()));
+        let (_, stable_after) = prepare_state_layout(&mut state, 60);
+        assert_eq!(stable, stable_after);
+        assert_eq!(
+            lines_ptr,
+            state.chat_layout.inner.as_ref().unwrap().lines.as_ptr()
+        );
+        assert_eq!(
+            offsets_ptr,
+            state.chat_layout.inner.as_ref().unwrap().offsets.as_ptr()
+        );
+
+        state.messages.push(message(MessageRole::User, "next turn"));
+        prepare_state_layout(&mut state, 60);
+        assert_ne!(
+            lines_ptr,
+            state.chat_layout.inner.as_ref().unwrap().lines.as_ptr()
+        );
+        let old_total = state.chat_layout.inner.as_ref().unwrap().total_height;
+        state.messages[1].content =
+            format!("{} {}", state.messages[1].content, "longer ".repeat(90));
+        prepare_state_layout(&mut state, 80);
+        assert_ne!(
+            old_total,
+            state.chat_layout.inner.as_ref().unwrap().total_height
+        );
+        assert_eq!(state.chat_layout.inner.as_ref().unwrap().width, 80);
+        let old_locale = state.chat_layout.inner.as_ref().unwrap().locale.clone();
+        state.chat_layout.inner.as_mut().unwrap().locale = "different".into();
+        prepare_state_layout(&mut state, 80);
+        assert_eq!(state.chat_layout.inner.as_ref().unwrap().locale, old_locale);
+    }
+
+    #[test]
     fn long_history_renders_only_the_tail_when_following() {
         let mut state = history_state(200);
         state.chat_follow_tail = true;
@@ -8973,7 +9230,6 @@ mod chat_viewport_tests {
         );
     }
 
-
     #[test]
     fn tall_viewport_shows_all_todo_items_when_content_fits() {
         // 回归：最大化窗口（高视口）下任务列表被贴底裁切，只露出部分条目；
@@ -8983,7 +9239,9 @@ mod chat_viewport_tests {
         state.welcome_frozen = true;
         state.todo_panel_expanded = true;
         state.chat_follow_tail = true;
-        state.messages.push(message(MessageRole::User, "do five things"));
+        state
+            .messages
+            .push(message(MessageRole::User, "do five things"));
         state.current_todos = Some(
             (1..=5)
                 .map(|i| wyj_tools::todo::TodoItem {
@@ -9026,7 +9284,9 @@ mod chat_viewport_tests {
         state.welcome_frozen = true;
         state.todo_panel_expanded = true;
         state.chat_follow_tail = true;
-        state.messages.push(message(MessageRole::User, "do many things"));
+        state
+            .messages
+            .push(message(MessageRole::User, "do many things"));
         const N: usize = 50;
         state.current_todos = Some(
             (1..=N)
@@ -9051,7 +9311,9 @@ mod chat_viewport_tests {
             "有任务看不见时必须能滚，否则是 false-fit 裁切: missing={missing:?}"
         );
         // follow_tail：缺失必须是从 1 起的连续前缀，尾部任务仍可见。
-        let first_visible = (1..=N).find(|i| !missing.contains(i)).expect("至少一条可见");
+        let first_visible = (1..=N)
+            .find(|i| !missing.contains(i))
+            .expect("至少一条可见");
         assert!(
             missing.iter().all(|&i| i < first_visible),
             "follow_tail 时缺失应来自列表顶部，missing={missing:?} first_visible={first_visible}"
