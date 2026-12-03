@@ -31,6 +31,16 @@ struct MemoryItem {
     body: String,        // 记忆正文
 }
 
+/// 一条已落盘的 v2 记忆条目（从 `.md` 文件解析，供 v3 迁移读取）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMemoryItem {
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub file_name: String,
+}
+
 /// 记忆存储：管理项目级持久化记忆文件
 pub struct MemoryStore {
     dir: PathBuf,
@@ -263,6 +273,80 @@ impl MemoryStore {
         }
         tracing::debug!("记忆已写入 {} 条 → {}", items.len(), self.dir.display());
         Ok(())
+    }
+
+    /// 列出本项目全部 v2 条目（供 v3 `memory import` 迁移用）。
+    ///
+    /// 直接扫目录而非走 `MEMORY.md` 索引：索引可能漏条（重建竞态、条目被
+    /// retention 删一半），迁移必须以文件为准。解析失败的文件跳过。
+    pub fn list_items(&self) -> Vec<LegacyMemoryItem> {
+        let mut items = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return items;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                fname.ends_with(".md") && fname != MEMORY_INDEX
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut name = String::new();
+            let mut description = String::new();
+            let mut kind = String::new();
+            if let Some(frontmatter) = content.strip_prefix("---") {
+                if let Some(end) = frontmatter.find("\n---") {
+                    for line in frontmatter[..end].lines() {
+                        let line = line.trim();
+                        if let Some(v) = line.strip_prefix("name:") {
+                            name = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("description:") {
+                            description = v.trim().to_string();
+                        } else if let Some(v) = line.strip_prefix("type:") {
+                            kind = v.trim().to_string();
+                        }
+                    }
+                }
+            }
+            if kind.is_empty() {
+                // 文件名前缀即 kind（`feedback_xxx.md`）。
+                kind = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.split('_').next())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if name.is_empty() {
+                name = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("legacy")
+                    .to_string();
+            }
+            let body = strip_frontmatter(&content).trim().to_string();
+            if body.is_empty() {
+                continue;
+            }
+            items.push(LegacyMemoryItem {
+                kind,
+                name,
+                description,
+                body,
+                file_name: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+        items
     }
 
     /// 每个 kind（feedback / tool / project / reference 等）的 `.md` 文件
@@ -622,6 +706,27 @@ mod tests {
         assert!(memory_priority("feedback_style.md") < memory_priority("user_role.md"));
         assert!(memory_priority("user_role.md") < memory_priority("project_arch.md"));
         assert!(memory_priority("project_arch.md") < memory_priority("reference_repo.md"));
+    }
+
+    /// M-H3: list_items 必须能把落盘的 v2 条目原样列出（迁移的数据源）。
+    #[test]
+    fn list_items_reads_written_v2_files() {
+        let base = tempfile::tempdir().unwrap();
+        let cwd = base.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = MemoryStore::new(base.path(), &cwd).unwrap();
+        std::fs::write(
+            store.dir.join("feedback_style.md"),
+            "---\nname: style\ndescription: 回答要简洁\nmetadata:\n  type: feedback\n---\n\n正文内容\n",
+        )
+        .unwrap();
+        std::fs::write(store.dir.join("MEMORY.md"), "- [x](feedback_style.md)\n").unwrap();
+        let items = store.list_items();
+        assert_eq!(items.len(), 1, "索引文件不应算作条目");
+        assert_eq!(items[0].kind, "feedback");
+        assert_eq!(items[0].name, "style");
+        assert_eq!(items[0].description, "回答要简洁");
+        assert_eq!(items[0].body, "正文内容");
     }
 
     #[test]

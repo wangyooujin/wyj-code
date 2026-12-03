@@ -45,6 +45,14 @@ pub enum MemoryCommand {
         #[arg(long, default_value = "CLI undo")]
         reason: String,
     },
+    /// 把 v2 的 `.md` 记忆导入 v3（M-H3：此前迁移路径只存在于注释里，
+    /// 升级用户的 v2 记忆在 v3 正常启动时既不迁移也不可达）。
+    /// 以 Legacy 来源、Project 作用域写入；重复执行靠 upsert 的
+    /// kind+标题+正文逐字去重收敛，不会越导越多。
+    Import {
+        #[arg(long)]
+        json: bool,
+    },
     /// 清空整个 Memory v3 库（Global + Project claims、jobs、audit），旧数据
     /// 移到 backups/<ts>/，`rejected_history.json` 保留。破坏性批操作，
     /// 必须显式 `--yes` 才执行；不带 `--yes` 直接 hard-bail。
@@ -84,6 +92,74 @@ pub fn run(command: MemoryCommand, cwd: &Path, enabled: bool, storage_scope: &st
                 println!(
                     "jobs: {} pending, {} failed",
                     status.pending_jobs, status.failed_jobs
+                );
+                // M-H3: 未迁移的 v2 记忆要显式报出来，不能静默不可达。
+                let legacy_count = wyj_core::MemoryStore::new(&base, cwd)
+                    .map(|legacy| legacy.list_items().len())
+                    .unwrap_or(0);
+                if legacy_count > 0 {
+                    println!(
+                        "legacy v2 memories: {legacy_count} not migrated (run `wyj-code memory import`)"
+                    );
+                }
+            }
+        }
+        MemoryCommand::Import { json } => {
+            let legacy = wyj_core::MemoryStore::new(&base, cwd)?;
+            let items = legacy.list_items();
+            let mut imported = 0usize;
+            let mut failed = 0usize;
+            for item in &items {
+                let kind = match item.kind.as_str() {
+                    "user" | "feedback" => wyj_core::MemoryClaimKind::Preference,
+                    "reference" => wyj_core::MemoryClaimKind::Reference,
+                    "tool" => wyj_core::MemoryClaimKind::Workflow,
+                    _ => wyj_core::MemoryClaimKind::Fact,
+                };
+                let title = if item.description.trim().is_empty() {
+                    item.name.clone()
+                } else {
+                    item.description.clone()
+                };
+                let request = MemoryWriteRequest {
+                    kind,
+                    scope: wyj_core::MemoryClaimScope::Project,
+                    title,
+                    content: item.body.clone(),
+                    entities: Vec::new(),
+                    tags: vec!["legacy-import".to_string()],
+                    source: wyj_core::MemorySource {
+                        kind: wyj_core::MemorySourceKind::Legacy,
+                        locator: format!("memory-v2:{}", item.file_name),
+                        observed_at: None,
+                    },
+                    evidence: Vec::new(),
+                    confidence: 0.8,
+                    expires_at: None,
+                    supersedes: None,
+                    task_status: None,
+                    task_steps: Vec::new(),
+                    blocked_reason: None,
+                };
+                match store.upsert(request) {
+                    Ok(_) => imported += 1,
+                    Err(error) => {
+                        failed += 1;
+                        eprintln!("import {} failed: {error}", item.file_name);
+                    }
+                }
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"found": items.len(), "imported": imported, "failed": failed})
+                );
+            } else {
+                println!(
+                    "legacy v2 memories: {} found, {} imported, {} failed",
+                    items.len(),
+                    imported,
+                    failed
                 );
             }
         }

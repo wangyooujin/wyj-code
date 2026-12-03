@@ -21,6 +21,9 @@ pub const MEMORY_V3_SCHEMA_VERSION: u32 = 3;
 const MAX_CONTEXT_BYTES: usize = 8_000;
 const DEFAULT_SEARCH_LIMIT: usize = 8;
 const MAX_JOB_ATTEMPTS: u32 = 3;
+/// M-M2: 审计日志封顶——GC 只保留最近这么多条、且不超 AUDIT_RETENTION_DAYS 天。
+const AUDIT_MAX_EVENTS: usize = 1_000;
+const AUDIT_RETENTION_DAYS: i64 = 90;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -260,6 +263,11 @@ pub struct MemoryJob {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// M-M3: 增量提取游标——本 job 入队时该 session 的消息总数。下一次入队
+    /// 从已有 job 的最大 covered_up_to 处继续，只提增量，不再每 3 轮把
+    /// 最近 40 条几乎原样重提一遍。旧文件无此字段时为 0（全量重提一次）。
+    #[serde(default)]
+    pub covered_up_to: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,7 +584,7 @@ impl MemoryV3Store {
             if !path.exists() {
                 continue;
             }
-            let mut records: Vec<MemoryRecord> = load_json_or_default(&path)?;
+            let mut records: Vec<MemoryRecord> = load_records(&path)?;
             let before = records.len();
             records.retain(|r| !is_expired(r));
             let mut changed = records.len() != before;
@@ -688,6 +696,11 @@ impl MemoryV3Store {
             }
         }
 
+        // 2.5 audit.jsonl —— M-M2: 纳入 GC 封顶（最近 1000 条 / 90 天）。
+        if let Err(error) = self.prune_audit() {
+            tracing::warn!("Memory v3 audit GC 失败: {error}");
+        }
+
         // 3. rejected_history.json —— 按 last_rejected_at 降序保留最新 max 条
         if cfg.memory_v3_rejected_history_max > 0 {
             let path = self.rejected_history_path();
@@ -786,7 +799,7 @@ impl MemoryV3Store {
         let _guard = self.write_critical();
         let scope_key = self.scope_key(request.scope)?;
         let path = self.records_path(request.scope);
-        let mut records = load_json_or_default::<Vec<MemoryRecord>>(&path)?;
+        let mut records = load_records(&path)?;
 
         if let Some(existing) = records.iter().find(|record| {
             (record.status == MemoryClaimStatus::Active
@@ -818,7 +831,19 @@ impl MemoryV3Store {
             // supersede，保留历史以备审计。
             find_task_predecessor(&records, &request)
         } else {
-            None
+            // M-M3: 同 kind + 同归一化标题但正文不同（逐字相等已在上方去重
+            // 返回）视为同一事实的改写版，自动 supersede 旧版。此前只有
+            // MutableState/Task 有这条路径，Fact/Preference/Event 换个说法
+            // 重写一遍就是一条新的 Active 记录，多版本并存互相稀释召回。
+            records
+                .iter()
+                .find(|record| {
+                    record.status == MemoryClaimStatus::Active
+                        && !is_expired(record)
+                        && record.kind == request.kind
+                        && normalize_for_match(&record.title) == normalize_for_match(&request.title)
+                })
+                .map(|record| record.id.clone())
         };
 
         let now = now_rfc3339();
@@ -932,13 +957,17 @@ impl MemoryV3Store {
 
         let mut hits = Vec::new();
         for (doc, (record, search_text)) in records.into_iter().zip(search_texts).enumerate() {
-            let mut score = scorer.score(doc, &query_terms);
+            // M-H1: 入围只看词法分量（BM25 + exact_phrase + entity 命中）。
+            // 此前是先把 source/kind boost 加进总分再判 0.35 门槛，一条与查询
+            // 毫无词法关系的 User 来源 Instruction 光 boost 就有 2.7 分，
+            // search 几乎永远返回满额噪声。boost 现在只参与入围后的排序。
+            let mut lexical = scorer.score(doc, &query_terms);
             let mut reasons = Vec::new();
 
             let query_trimmed = query.trim().to_lowercase();
             let haystack = search_text.to_lowercase();
             if query_trimmed.chars().count() >= 2 && haystack.contains(&query_trimmed) {
-                score += 5.0;
+                lexical += 5.0;
                 reasons.push("exact_phrase".to_string());
             }
             let expanded_lower = expanded.to_lowercase();
@@ -951,17 +980,22 @@ impl MemoryV3Store {
                 })
                 .count();
             if entity_matches > 0 {
-                score += entity_matches as f32 * 4.0;
+                lexical += entity_matches as f32 * 4.0;
                 reasons.push(format!("entity_matches={entity_matches}"));
             }
-            score *= 0.5 + record.confidence.clamp(0.0, 1.0);
+            // 零词法命中直接出局；query_terms 为空时 BM25 恒为 0，若查询本身
+            // 也没有 exact/entity 命中同样返回空——不再全量放行。
+            if lexical <= 0.0 {
+                continue;
+            }
+            let mut score = lexical * (0.5 + record.confidence.clamp(0.0, 1.0));
             score += source_boost(record.source.kind);
             score += kind_boost(record.kind);
             score += recency_boost(&record);
             if record.source.kind == MemorySourceKind::Legacy {
                 score *= 0.75;
             }
-            if score > 0.35 || query_terms.is_empty() {
+            if score > 0.35 {
                 reasons.push(format!("hybrid_score={score:.2}"));
                 hits.push(MemorySearchHit {
                     record,
@@ -1209,10 +1243,27 @@ impl MemoryV3Store {
 
         if !open_tasks.is_empty() {
             out.push_str("### Open Tasks\n");
-            for task in &open_tasks {
+            // M-M4: 此前 Open Tasks 是 Brief 里唯一无条数上限的段，僵尸任务
+            // 攒多了会把 8000 字节预算吃光、把后面的 Top Claims 挤出截断。
+            // 只渲染最近更新的 5 条，其余一行带过；InProgress 超 30 天未
+            // 更新的标注 stale，让模型知道它可能早已被放弃。
+            let total_open = open_tasks.len();
+            for task in open_tasks.iter().take(5) {
                 let status = match task.task_status {
                     Some(TaskStatus::Blocked) => "blocked",
                     _ => "in_progress",
+                };
+                let is_stale = chrono::DateTime::parse_from_rfc3339(&task.updated_at)
+                    .map(|updated| {
+                        now.signed_duration_since(updated.with_timezone(&Utc))
+                            .num_days()
+                            > 30
+                    })
+                    .unwrap_or(false);
+                let stale_suffix = if is_stale {
+                    " stale(>30d未更新)"
+                } else {
+                    ""
                 };
                 let next_step = task
                     .task_steps
@@ -1229,8 +1280,20 @@ impl MemoryV3Store {
                     String::new()
                 };
                 out.push_str(&format!(
-                    "- [{}] {} — status={}, updated_at={}\n  next: {}{}\n",
-                    task.id, task.title, status, task.updated_at, next_step, blocked_suffix
+                    "- [{}] {} — status={}, updated_at={}{}\n  next: {}{}\n",
+                    task.id,
+                    task.title,
+                    status,
+                    task.updated_at,
+                    stale_suffix,
+                    next_step,
+                    blocked_suffix
+                ));
+            }
+            if total_open > 5 {
+                out.push_str(&format!(
+                    "- …另有 {} 条较早的开放任务未列出（用 Memory 工具查看）\n",
+                    total_open - 5
                 ));
             }
             out.push('\n');
@@ -1306,11 +1369,10 @@ impl MemoryV3Store {
         if !self.is_enabled() {
             return Ok(Vec::new());
         }
-        let records: Vec<MemoryRecord> =
-            load_json_or_default::<Vec<MemoryRecord>>(&self.global_records_path())?
-                .into_iter()
-                .filter(|record| record.status == MemoryClaimStatus::PendingGlobalCandidate)
-                .collect();
+        let records: Vec<MemoryRecord> = load_records(&self.global_records_path())?
+            .into_iter()
+            .filter(|record| record.status == MemoryClaimStatus::PendingGlobalCandidate)
+            .collect();
         Ok(records)
     }
 
@@ -1319,7 +1381,7 @@ impl MemoryV3Store {
     pub fn confirm_global_candidate(&self, id: &str) -> Result<MemoryRecord> {
         let _guard = self.write_critical();
         let path = self.global_records_path();
-        let mut records = load_json_or_default::<Vec<MemoryRecord>>(&path)?;
+        let mut records = load_records(&path)?;
         let Some(record) = records.iter_mut().find(|record| record.id == id) else {
             anyhow::bail!("Global 候选不存在或不在 global 作用域: {id}")
         };
@@ -1347,7 +1409,7 @@ impl MemoryV3Store {
     pub fn reject_global_candidate(&self, id: &str, reason: &str) -> Result<MemoryRecord> {
         let _guard = self.write_critical();
         let path = self.global_records_path();
-        let mut records = load_json_or_default::<Vec<MemoryRecord>>(&path)?;
+        let mut records = load_records(&path)?;
         let Some(record) = records.iter_mut().find(|record| record.id == id) else {
             anyhow::bail!("Global 候选不存在或不在 global 作用域: {id}")
         };
@@ -1418,7 +1480,7 @@ impl MemoryV3Store {
     pub fn forget(&self, id: &str, reason: &str) -> Result<MemoryRecord> {
         let _guard = self.write_critical();
         for path in self.accessible_record_paths() {
-            let mut records = load_json_or_default::<Vec<MemoryRecord>>(&path)?;
+            let mut records = load_records(&path)?;
             let Some(index) = records.iter().position(|record| record.id == id) else {
                 continue;
             };
@@ -1487,12 +1549,30 @@ impl MemoryV3Store {
         if !self.is_enabled() || messages.len() < 2 {
             return Ok(None);
         }
-        let transcript = messages_to_evidence_text(messages);
+        let _guard = self.write_critical();
+        let mut jobs = load_json_or_default::<Vec<MemoryJob>>(&self.jobs_path())?;
+        // M-M3: 增量游标——从本 session 已入队 job 覆盖到的位置继续。
+        // Failed 的 job 不推进游标（它那段还要靠后续 job 补提）；历史被
+        // compact/clear 压短到游标之前时游标失效，回到 0 重提当前窗口。
+        let mut start = jobs
+            .iter()
+            .filter(|job| job.session_id == session_id && job.status != MemoryJobStatus::Failed)
+            .map(|job| job.covered_up_to)
+            .max()
+            .unwrap_or(0);
+        if start > messages.len() {
+            start = 0;
+        }
+        if messages.len() - start < 2 {
+            return Ok(None);
+        }
+        // M-H2: 入队前必须脱敏——jobs.json 是落盘的原始对话全文，此前是全仓
+        // 唯一漏 redact 的路径，粘进对话的密钥会明文躺数周。脱敏在指纹计算
+        // 之前做，去重口径也随之以脱敏后文本为准。
+        let transcript = redact_sensitive_text(&messages_to_evidence_text(&messages[start..]));
         if transcript.trim().is_empty() {
             return Ok(None);
         }
-        let _guard = self.write_critical();
-        let mut jobs = load_json_or_default::<Vec<MemoryJob>>(&self.jobs_path())?;
         let fingerprint = stable_text_hash(&format!("{session_id}\n{transcript}"));
         if jobs.iter().any(|job| {
             stable_text_hash(&format!("{}\n{}", job.session_id, job.transcript)) == fingerprint
@@ -1510,6 +1590,7 @@ impl MemoryV3Store {
             updated_at: now,
             attempts: 0,
             last_error: None,
+            covered_up_to: messages.len(),
         });
         crate::serialize::write_json_atomic(&self.jobs_path(), &jobs)?;
         Ok(Some(id))
@@ -1641,7 +1722,7 @@ impl MemoryV3Store {
     fn all_accessible_records(&self) -> Result<Vec<MemoryRecord>> {
         let mut out = Vec::new();
         for path in self.accessible_record_paths() {
-            out.extend(load_json_or_default::<Vec<MemoryRecord>>(&path)?);
+            out.extend(load_records(&path)?);
         }
         Ok(out)
     }
@@ -1705,6 +1786,11 @@ impl MemoryV3Store {
     }
 
     fn audit_path(&self) -> PathBuf {
+        self.project_dir().join("audit.jsonl")
+    }
+
+    /// 旧版审计文件（整份 JSON 数组）。仅用于一次性迁移到 JSONL。
+    fn legacy_audit_path(&self) -> PathBuf {
         self.project_dir().join("audit.json")
     }
 
@@ -1765,6 +1851,9 @@ impl MemoryV3Store {
         } else {
             job.status = MemoryJobStatus::Completed;
             job.last_error = None;
+            // M-H2: 成功后 transcript 已无用途，清空只留元数据，避免原始
+            // 对话在已完成 job 里继续躺到 GC 挤掉为止。
+            job.transcript.clear();
         }
         job.updated_at = now_rfc3339();
         crate::serialize::write_json_atomic(&self.jobs_path(), &jobs)
@@ -1887,16 +1976,82 @@ impl MemoryV3Store {
         Ok(written)
     }
 
+    /// M-M2: 审计改为 JSONL 追加写。此前是「加载整个 Vec → push → 整文件
+    /// 重写」，且无上限无 GC——每条记忆的每次写操作都背一份随历史线性
+    /// 增长的成本。现在追加是 O(1)；存量封顶由 GC 的 `prune_audit` 负责
+    /// （最近 [`AUDIT_MAX_EVENTS`] 条且不超 [`AUDIT_RETENTION_DAYS`] 天）。
     fn append_audit_locked(&self, action: &str, record_id: &str, detail: &str) -> Result<()> {
-        let mut events = load_json_or_default::<Vec<MemoryAuditEvent>>(&self.audit_path())?;
-        events.push(MemoryAuditEvent {
+        self.migrate_legacy_audit_once()?;
+        let event = MemoryAuditEvent {
             id: format!("audit_{}", Uuid::new_v4().simple()),
             action: action.to_string(),
             record_id: record_id.to_string(),
             at: now_rfc3339(),
             detail: redact_sensitive_text(detail),
-        });
-        crate::serialize::write_json_atomic(&self.audit_path(), &events)
+        };
+        let line = serde_json::to_string(&event)?;
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.audit_path())?;
+        writeln!(file, "{line}")?;
+        Ok(())
+    }
+
+    /// 旧 `audit.json`（JSON 数组）一次性迁到 `audit.jsonl`：逐条转行、
+    /// 原文件改名 `.migrated` 保留，不删除。
+    fn migrate_legacy_audit_once(&self) -> Result<()> {
+        let legacy = self.legacy_audit_path();
+        if !legacy.exists() || self.audit_path().exists() {
+            return Ok(());
+        }
+        let events = load_json_or_default::<Vec<MemoryAuditEvent>>(&legacy)?;
+        let mut text = String::new();
+        for event in &events {
+            text.push_str(&serde_json::to_string(event)?);
+            text.push('\n');
+        }
+        crate::serialize::write_atomic(&self.audit_path(), text.as_bytes())?;
+        let migrated = self.project_dir().join("audit.json.migrated");
+        fs::rename(&legacy, &migrated)?;
+        Ok(())
+    }
+
+    /// GC 用：把 audit.jsonl 截到最近 [`AUDIT_MAX_EVENTS`] 条、且丢弃
+    /// [`AUDIT_RETENTION_DAYS`] 天前的事件。无变化时不写盘。
+    fn prune_audit(&self) -> Result<()> {
+        let path = self.audit_path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        let cutoff = Utc::now() - chrono::Duration::days(AUDIT_RETENTION_DAYS);
+        let mut kept: Vec<&str> = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let too_old = serde_json::from_str::<MemoryAuditEvent>(line)
+                .ok()
+                .and_then(|event| chrono::DateTime::parse_from_rfc3339(&event.at).ok())
+                .map(|at| at.with_timezone(&Utc) < cutoff)
+                .unwrap_or(false);
+            if !too_old {
+                kept.push(line);
+            }
+        }
+        if kept.len() > AUDIT_MAX_EVENTS {
+            kept.drain(..kept.len() - AUDIT_MAX_EVENTS);
+        }
+        let total = text.lines().filter(|l| !l.trim().is_empty()).count();
+        if kept.len() != total {
+            let mut out = kept.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            crate::serialize::write_atomic(&path, out.as_bytes())?;
+        }
+        Ok(())
     }
 
     /// 记忆镜像目录（每条 claim 一个 markdown 文件）。
@@ -1939,7 +2094,7 @@ impl MemoryV3Store {
         }
         // 按 scope 找到真源文件，只改那一条。
         let path = self.records_path(record.scope);
-        let mut scoped = load_json_or_default::<Vec<MemoryRecord>>(&path)?;
+        let mut scoped = load_records(&path)?;
         let mut updated = record.clone();
         updated.content = edited;
         updated.updated_at = now_rfc3339();
@@ -1975,8 +2130,11 @@ impl MemoryV3Store {
         });
         for record in records {
             let expired = if is_expired(&record) { " expired" } else { "" };
+            // M-M1: INDEX 只写元数据。此前每条记录的完整 content 都拼进来
+            // 整文件重写，INDEX 随库线性膨胀到 MB 级、每次 upsert 都是
+            // O(全库) 写放大。正文看 records.json 或逐条 markdown 镜像。
             out.push_str(&format!(
-                "## {} — {}\n\n- id: `{}`\n- kind/scope: `{:?}` / `{:?}:{}`\n- status: `{:?}{}`\n- source: `{:?}` `{}`\n- observed_at: `{}`\n- expires_at: `{}`\n- supersedes: `{}`\n\n{}\n\n",
+                "## {} — {}\n\n- id: `{}`\n- kind/scope: `{:?}` / `{:?}:{}`\n- status: `{:?}{}`\n- source: `{:?}` `{}`\n- observed_at: `{}`\n- expires_at: `{}`\n- supersedes: `{}`\n- updated_at: `{}`\n\n",
                 record.title,
                 record.id,
                 record.id,
@@ -1990,7 +2148,7 @@ impl MemoryV3Store {
                 record.source.observed_at.as_deref().unwrap_or("unknown"),
                 record.expires_at.as_deref().unwrap_or("none"),
                 record.supersedes.as_deref().unwrap_or("none"),
-                record.content
+                record.updated_at
             ));
         }
         write_text_atomic(path, &out)
@@ -2497,6 +2655,78 @@ fn load_rejected_history(path: &Path) -> Result<RejectedHistory> {
     load_json_or_default::<RejectedHistory>(path)
 }
 
+/// M-H3: records.json 的容错加载。此前是整体 `Vec<MemoryRecord>` 一次解析，
+/// 任一条记录损坏（或未来版本增删必填字段）就整库不可读：Brief 静默变空、
+/// search/status 直接 Err、upsert 硬失败，用户只看到「记忆突然没了」。
+///
+/// 两段式 salvage：
+/// 1. 先解析成 `Vec<serde_json::Value>`，逐条尝试成 `MemoryRecord`，坏条目
+///    跳过并计数告警，其余记录照常可用；
+/// 2. 顶层结构本身都不是 JSON 数组（整文件损坏）时，把原文件改名隔离为
+///    `records.corrupt-<ts>.json`（搬走不删除，与 clear_all 的风格一致），
+///    返回空库让系统继续工作，而不是反复在同一份坏文件上报错。
+/// 3. `schema_version` 高于本版的条目视为不可读（来自更新版本的写入），
+///    同样跳过计数，避免用旧结构误读新数据。
+fn load_records(path: &Path) -> Result<Vec<MemoryRecord>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("读取失败: {}", path.display()));
+        }
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: std::result::Result<Vec<serde_json::Value>, _> = serde_json::from_str(&text);
+    let values = match parsed {
+        Ok(values) => values,
+        Err(error) => {
+            let stamp = Utc::now().format("%Y%m%d%H%M%S");
+            let quarantine = path.with_file_name(format!("records.corrupt-{stamp}.json"));
+            tracing::warn!(
+                path = %path.display(),
+                quarantine = %quarantine.display(),
+                %error,
+                "Memory v3 records 文件整文件解析失败，已隔离坏文件并起空库"
+            );
+            if let Err(rename_error) = fs::rename(path, &quarantine) {
+                tracing::warn!("隔离坏 records 文件失败: {rename_error}");
+            }
+            return Ok(Vec::new());
+        }
+    };
+    let mut records = Vec::with_capacity(values.len());
+    let mut skipped = 0usize;
+    for value in values {
+        match serde_json::from_value::<MemoryRecord>(value) {
+            Ok(record) if record.schema_version <= MEMORY_V3_SCHEMA_VERSION => {
+                records.push(record);
+            }
+            Ok(record) => {
+                skipped += 1;
+                tracing::warn!(
+                    id = %record.id,
+                    schema_version = record.schema_version,
+                    "跳过 schema_version 高于本版的 Memory v3 记录"
+                );
+            }
+            Err(_) => {
+                skipped += 1;
+            }
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            path = %path.display(),
+            skipped,
+            kept = records.len(),
+            "Memory v3 records 有条目解析失败，已跳过坏条目"
+        );
+    }
+    Ok(records)
+}
+
 fn save_rejected_history(path: &Path, history: &RejectedHistory) -> Result<()> {
     crate::serialize::write_json_atomic(path, history)
 }
@@ -2707,6 +2937,25 @@ mod tests {
         assert_eq!(hits[0].record.title, "当前持仓");
     }
 
+    /// M-H1: 与查询零词法命中的记忆不得靠 source/kind boost 入围。
+    #[test]
+    fn search_returns_nothing_for_lexically_unrelated_query() {
+        let (_base, _project, store) = store();
+        store
+            .upsert(holdings_request(
+                "招商银行 600036 1000股，成本35.20",
+                "2026-08-20T09:30:00+08:00",
+            ))
+            .unwrap();
+        let hits = store
+            .search("how to bake sourdough bread at home", None, None)
+            .unwrap();
+        assert!(hits.is_empty(), "零词法命中不应入围，实际: {hits:?}");
+        // 查询被过滤到无词项时同样不放行全量。
+        let hits = store.search("！！！", None, None).unwrap();
+        assert!(hits.is_empty(), "空词项查询不应全量放行，实际: {hits:?}");
+    }
+
     #[test]
     fn continuation_query_uses_recent_task_context() {
         let (_base, _project, store) = store();
@@ -2821,6 +3070,121 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// M-M3: 第二次入队只提增量——相同消息不再入队，追加的消息才成新 job，
+    /// 且新 job 的 transcript 不含已覆盖的旧消息。
+    #[test]
+    fn extraction_enqueue_is_incremental_per_session() {
+        let (_base, _project, store) = store();
+        let mut messages = vec![
+            Message::user("第一段对话内容甲"),
+            Message::assistant_text("收到甲"),
+        ];
+        let first = store.enqueue_extraction("sess-inc", &messages).unwrap();
+        assert!(first.is_some());
+        // 没有新消息：不重复入队。
+        let again = store.enqueue_extraction("sess-inc", &messages).unwrap();
+        assert!(again.is_none(), "无增量时不应重复入队");
+        messages.push(Message::user("第二段对话内容乙"));
+        messages.push(Message::assistant_text("收到乙"));
+        let second = store
+            .enqueue_extraction("sess-inc", &messages)
+            .unwrap()
+            .expect("有增量应入队");
+        let jobs = store.jobs().unwrap();
+        let job = jobs.iter().find(|j| j.id == second).unwrap();
+        assert!(job.transcript.contains("第二段对话内容乙"));
+        assert!(
+            !job.transcript.contains("第一段对话内容甲"),
+            "增量 job 不应重提已覆盖消息，实际: {}",
+            job.transcript
+        );
+        assert_eq!(job.covered_up_to, 4);
+    }
+
+    /// M-M3: 同 kind 同标题不同正文应 supersede 旧版，而不是多版本并存。
+    #[test]
+    fn same_title_fact_with_new_content_supersedes_old_version() {
+        let (_base, _project, store) = store();
+        let first = store
+            .upsert(fact_request("部署机器", "部署在 A 机"))
+            .unwrap();
+        let second = store
+            .upsert(fact_request("部署机器", "部署在 B 机"))
+            .unwrap();
+        assert_eq!(second.supersedes.as_deref(), Some(first.id.as_str()));
+        let records = store.all_accessible_records().unwrap();
+        let active: Vec<_> = records
+            .iter()
+            .filter(|r| r.status == MemoryClaimStatus::Active && r.title == "部署机器")
+            .collect();
+        assert_eq!(active.len(), 1, "同题事实只应有一条 Active");
+        assert_eq!(active[0].content, "部署在 B 机");
+    }
+
+    /// M-M1/M-M2: INDEX 只含元数据不含正文；审计是 JSONL 追加，旧
+    /// audit.json 会被一次性迁移。
+    #[test]
+    fn index_holds_metadata_only_and_audit_is_jsonl_with_legacy_migration() {
+        let (_base, _project, store) = store();
+        // 预置一份旧格式 audit.json（1 条），首次写审计时应迁到 jsonl。
+        let legacy = store.legacy_audit_path();
+        let old_event = MemoryAuditEvent {
+            id: "audit_old".to_string(),
+            action: "write".to_string(),
+            record_id: "mem_old".to_string(),
+            at: "2026-08-01T00:00:00+08:00".to_string(),
+            detail: "old".to_string(),
+        };
+        std::fs::write(&legacy, serde_json::to_string(&vec![old_event]).unwrap()).unwrap();
+
+        store
+            .upsert(fact_request("索引测试", "正文不应出现在 INDEX 里"))
+            .unwrap();
+
+        let index = std::fs::read_to_string(store.project_dir().join("INDEX.md")).unwrap();
+        assert!(index.contains("索引测试"), "INDEX 应含标题元数据");
+        assert!(
+            !index.contains("正文不应出现在 INDEX 里"),
+            "INDEX 不得再拼入 record 全文"
+        );
+
+        let audit_text = std::fs::read_to_string(store.audit_path()).unwrap();
+        let lines: Vec<_> = audit_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert!(lines.len() >= 2, "迁移的旧事件 + 新事件都应在 jsonl 里");
+        assert!(lines[0].contains("audit_old"), "旧事件应被迁移保留");
+        assert!(!legacy.exists(), "旧 audit.json 应被改名迁移");
+        assert!(store.project_dir().join("audit.json.migrated").exists());
+    }
+
+    /// M-H2: 入队落盘的 transcript 必须已脱敏；job 成功后 transcript 清空。
+    #[test]
+    fn enqueued_job_transcript_is_redacted_and_cleared_on_success() {
+        let (_base, _project, store) = store();
+        let secret = "sk-1234567890abcdefghijklmnop";
+        let messages = vec![
+            Message::user(format!("我的 key 是 {secret}，记住项目用它调接口")),
+            Message::assistant_text("已记录。"),
+        ];
+        let id = store
+            .enqueue_extraction("session-secret", &messages)
+            .unwrap()
+            .expect("应入队");
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(
+            !jobs[0].transcript.contains(secret),
+            "jobs.json 不得明文落盘密钥，实际: {}",
+            jobs[0].transcript
+        );
+        store.finish_job(&id, None).unwrap();
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs[0].status, MemoryJobStatus::Completed);
+        assert!(jobs[0].transcript.is_empty(), "成功后 transcript 应清空");
     }
 
     /// `with_roots` 把项目层与 Global 层拆到两处时，两者各落各的，
@@ -3739,6 +4103,48 @@ mod tests {
             "活跃记忆必须至少留一条，实际 {}（旧实现会压到 0）",
             status.active_records
         );
+    }
+
+    /// M-H3: 一条坏记录不得杀全库——逐条 salvage，其余记录照常可用。
+    #[test]
+    fn load_records_salvages_good_entries_around_a_bad_one() {
+        let (_base, _project, store) = store();
+        store
+            .upsert(holdings_request(
+                "招商银行 600036 1000股",
+                "2026-08-20T09:30:00+08:00",
+            ))
+            .unwrap();
+        let path = store.project_records_path();
+        let mut values: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        values.push(serde_json::json!({"id": "broken", "kind": "fact"}));
+        std::fs::write(&path, serde_json::to_string(&values).unwrap()).unwrap();
+        let records = load_records(&path).unwrap();
+        assert_eq!(records.len(), 1, "坏条目应被跳过，好条目保留");
+        // 整库入口也不再报错。
+        assert_eq!(store.all_accessible_records().unwrap().len(), 1);
+    }
+
+    /// M-H3: 整文件损坏时隔离改名起空库，而不是反复报错。
+    #[test]
+    fn load_records_quarantines_a_fully_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.json");
+        std::fs::write(&path, "{not json at all").unwrap();
+        let records = load_records(&path).unwrap();
+        assert!(records.is_empty());
+        assert!(!path.exists(), "坏文件应被改名隔离");
+        let quarantined: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("records.corrupt-")
+            })
+            .collect();
+        assert_eq!(quarantined.len(), 1, "应留一份隔离副本而不是删除");
     }
 
     #[test]

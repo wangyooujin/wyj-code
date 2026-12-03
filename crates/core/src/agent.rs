@@ -2771,7 +2771,19 @@ impl Agent {
                                     request_max_tokens,
                                 )
                                 .calibrated_total(ratio);
-                                session.note_context_overflow(rejected);
+                                // C-H2: 被拒总量只是上界证据（真实窗口 < 它），
+                                // 直接记原值会系统性偏大、下一轮照样 400。端点
+                                // 在正文里明示上限时以明示值为准；没有明示时
+                                // 记打折值（×0.85），让收紧一步到位而不是靠
+                                // 逐次被拒 ratchet。
+                                let reported_limit = error
+                                    .downcast_ref::<wyj_api::ProviderError>()
+                                    .and_then(|e| e.context_limit_hint());
+                                let hint_value = match reported_limit {
+                                    Some(limit) if limit > 0 => limit,
+                                    _ => (rejected as f32 * 0.85) as u32,
+                                };
+                                session.note_context_overflow(hint_value);
                                 on_text(&wyj_i18n::tr("agent.context_overflow"));
                                 match crate::compact::compact_session_with_session_memory(
                                     session,

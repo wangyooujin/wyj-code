@@ -30,6 +30,23 @@ use wyj_api::types::ToolDefinition;
 use wyj_core::tool::{Tool, ToolContext, ToolResult};
 
 const MAX_MATCHES: usize = 500;
+/// C-M3: 总输出字节预算。此前只有条数上限，含超长行的仓库里 500 条
+/// 匹配行能撑出兆级 tool_result，只能等 persist_cap 事后砍头尾。
+const MAX_OUTPUT_BYTES: usize = 30_000;
+/// C-M3: 单行渲染上限（字节），超限行内截断并标注。
+const MAX_LINE_BYTES: usize = 2_000;
+
+/// 把一行压到 [`MAX_LINE_BYTES`] 内（按 char boundary 截断并标注）。
+fn cap_grep_line(line: String) -> String {
+    if line.len() <= MAX_LINE_BYTES {
+        return line;
+    }
+    let boundary = (0..=MAX_LINE_BYTES)
+        .rev()
+        .find(|&b| line.is_char_boundary(b))
+        .unwrap_or(0);
+    format!("{}…[行过长，已截断]", &line[..boundary])
+}
 /// content 模式默认输出行数上限
 const DEFAULT_CONTENT_LIMIT: usize = 200;
 /// files_with_matches 模式默认文件数上限
@@ -198,6 +215,11 @@ impl Tool for GrepTool {
         if truncated {
             out.push_str(&format!("\n（已截断，仅显示前 {head_limit} 条）"));
         }
+        // C-M3: 条数上限之外再卡总字节数；超限全文落 spill，上下文里只留
+        // 头尾 + 路径，而不是等 persist_cap 静默砍掉中间。
+        if out.len() > MAX_OUTPUT_BYTES {
+            out = crate::spill::spill_truncated(&out, 20_000, 10_000, "grep");
+        }
         Ok(ToolResult::ok(out))
     }
 }
@@ -334,6 +356,7 @@ fn rg_backend(root: &Path, spec: &SearchSpec) -> Option<(Vec<String>, bool)> {
             continue; // rg 用 `--` 分隔相邻上下文组，原生实现不输出
         }
         let is_match = spec.mode == OutputMode::Content && is_match_line(&line, &prefix);
+        let line = cap_grep_line(line);
         out.push(line);
         if is_match {
             matches += 1;
@@ -428,6 +451,7 @@ struct Accum {
 impl Accum {
     /// 追加一行；触及上限时置 `truncated` 并返回 false，调用方应立即停止扫描。
     fn push(&mut self, line: String, is_match: bool, head_limit: usize) -> bool {
+        let line = cap_grep_line(line);
         self.out.push(line);
         if is_match {
             self.matches += 1;
