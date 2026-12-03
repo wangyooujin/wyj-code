@@ -3165,7 +3165,7 @@ mod tests {
     #[test]
     fn enqueued_job_transcript_is_redacted_and_cleared_on_success() {
         let (_base, _project, store) = store();
-        let secret = "sk-1234567890abcdefghijklmnop";
+        let secret = format!("sk-{}", "A".repeat(32));
         let messages = vec![
             Message::user(format!("我的 key 是 {secret}，记住项目用它调接口")),
             Message::assistant_text("已记录。"),
@@ -3177,7 +3177,7 @@ mod tests {
         let jobs = store.jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert!(
-            !jobs[0].transcript.contains(secret),
+            !jobs[0].transcript.contains(secret.as_str()),
             "jobs.json 不得明文落盘密钥，实际: {}",
             jobs[0].transcript
         );

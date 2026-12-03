@@ -1,0 +1,6 @@
+# M-H2 脱敏测试曾用一条人工构造的假 sk- 密钥作夹具（非真实凭据），
+# 已改为运行时拼装（format!("sk-{}", "A".repeat(32))，与 secret.rs 既有测试同款）。
+# 但假值字面量已进入以下两个远端提交的历史，全历史扫描仍会命中，
+# 故按指纹豁免这两处历史记录；新代码不再产生该字面量。
+8e853de4aa1ecb87515b1a3190be0736ec6fada0:crates/core/src/memory_v3.rs:generic-api-key:3168
+b894a20c4947dcceec5d72e98f2ce95b364c083e:crates/core/src/memory_v3.rs:generic-api-key:3168
