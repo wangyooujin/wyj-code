@@ -91,7 +91,7 @@ pub use interfaces::{
     WorkflowPermissionCeiling, WorkflowSpec, WorkspaceAcceptResult, WorkspaceDiff,
     WorkspaceDiffSummary, INTERFACE_SCHEMA_VERSION,
 };
-pub use memory::{project_id, MemoryStore};
+pub use memory::{project_id, LegacyMemoryItem, MemoryStore};
 pub use memory_v3::{
     ClearAllReport, MemoryClaimKind, MemoryClaimScope, MemoryClaimStatus, MemoryEvidence,
     MemoryJob, MemoryJobStatus, MemoryRecord, MemorySearchHit, MemorySource, MemorySourceKind,

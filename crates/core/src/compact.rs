@@ -356,7 +356,7 @@ impl ContextAudit {
     /// 撞 400 的概率与「明明还早却已压缩」的误触发都在这个偏差里。
     pub fn calibrated_prompt(&self, ratio: f32) -> u32 {
         let prompt = self.prompt_tokens();
-        (prompt as f32 * ratio.clamp(0.5, 2.0)).round() as u32
+        (prompt as f32 * ratio.clamp(0.4, 3.0)).round() as u32
     }
 
     /// 用**实测校准系数**修正后的整次请求占用（prompt + 输出预留）。
@@ -628,19 +628,51 @@ fn estimate_image_tokens(b64_len: usize) -> usize {
     (b64_len * 3 / 4 / 750).min(1600)
 }
 
-/// 启发式 token 估算：CJK 字符按 1.5 token/字，其余按 0.33 token/字
-/// （≈3 字符/token，对代码/JSON 内容更贴近 Claude BPE 真实值）。
-pub fn estimate_text_tokens(text: &str) -> usize {
+/// 高 token 密度脚本：这些文字在 Claude/GPT 的 BPE 下约 1–2 token/字，
+/// 此前一律落进 `other / 3`（0.33 token/字）被低估 3–6 倍（C-H1）。
+/// 覆盖：谚文字母/音节、西里尔、阿拉伯、希伯来、泰文、希腊、emoji 与
+/// 组合符（ZWJ / 变体选择符本身不独立计字面量，但序列按高密度计）。
+fn is_high_density_script(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0590..=0x05FF |   // 希伯来
+        0x0600..=0x06FF |   // 阿拉伯
+        0x0750..=0x077F |   // 阿拉伯补充
+        0x0400..=0x04FF |   // 西里尔
+        0x0370..=0x03FF |   // 希腊
+        0x0E00..=0x0E7F |   // 泰文
+        0x1100..=0x11FF |   // 谚文字母
+        0xAC00..=0xD7AF |   // 谚文音节
+        0x2600..=0x27BF |   // 杂项符号 / 装饰符号
+        0x1F300..=0x1FAFF | // emoji 主区
+        0x200D |            // ZWJ
+        0xFE0F              // 变体选择符 VS16
+    )
+}
+
+/// 三档计数：(CJK 数, 高密度脚本数, 其余数)。整数版与浮点版共用，
+/// 避免两处口径漂移。
+fn count_script_buckets(text: &str) -> (usize, usize, usize) {
     let mut cjk = 0usize;
+    let mut dense = 0usize;
     let mut other = 0usize;
     for ch in text.chars() {
         if is_cjk(ch) {
             cjk += 1;
+        } else if is_high_density_script(ch) {
+            dense += 1;
         } else {
             other += 1;
         }
     }
-    (cjk * 3 / 2) + (other / 3)
+    (cjk, dense, other)
+}
+
+/// 启发式 token 估算：CJK 字符按 1.5 token/字，高密度脚本按 1.15 token/字，
+/// 其余按 0.33 token/字（≈3 字符/token，对代码/JSON 内容更贴近 Claude
+/// BPE 真实值）。
+pub fn estimate_text_tokens(text: &str) -> usize {
+    let (cjk, dense, other) = count_script_buckets(text);
+    (cjk * 3 / 2) + (dense * 23 / 20) + (other / 3)
 }
 
 /// 浮点版文本 token 估算，供**按增量累加**的调用方使用（如 TUI 的流式速率）。
@@ -649,16 +681,8 @@ pub fn estimate_text_tokens(text: &str) -> usize {
 /// 单个 ASCII 字符是 `1 / 3 = 0`，一帧几十个小 delta 加完仍是 0——整段消息的
 /// 粗估没有这个问题（片段足够长），所以整数版保持原语义不动。
 pub fn estimate_text_tokens_f64(text: &str) -> f64 {
-    let mut cjk = 0usize;
-    let mut other = 0usize;
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            cjk += 1;
-        } else {
-            other += 1;
-        }
-    }
-    cjk as f64 * 1.5 + other as f64 / 3.0
+    let (cjk, dense, other) = count_script_buckets(text);
+    cjk as f64 * 1.5 + dense as f64 * 1.15 + other as f64 / 3.0
 }
 
 /// 判断字符是否为 CJK 统一表意文字或常见全角字符（中日韩）。
@@ -961,7 +985,13 @@ async fn compact_session_full(
                 }
                 _ => {
                     // ── 独立请求路径（无前缀可复用，或高代际故意不用前缀） ──
-                    let conv_text = messages_to_text(&llm_source);
+                    // C-M1: 摘要输入总预算按窗口 50% 换算（字符数 ≈ 窗口
+                    // token 数，中英混排约 2 字符/token 的保守口径），不再
+                    // 用固定 600/400 字把长指令在摘要前先砍掉 88%。
+                    let conv_text = messages_to_text_with_budget(
+                        &llm_source,
+                        (context_window as usize).max(24_000),
+                    );
                     let prompt = if past_generation_cap {
                         crate::prompts::compact_reset_prompt(&conv_text)
                     } else {
@@ -1038,8 +1068,8 @@ async fn compact_session_full(
     // 里这份临时切片，而它在函数返回时即失效。
     //
     // 归档的是 `to_compact`（即将被丢弃的那段）的完整 JSON，不是摘要——
-    // 摘要里已经只有 600 字符正文和 400 字符工具结果（`messages_to_text`
-    // 的截断），不足以回答「压缩前到底写了什么」。
+    // 摘要输入经过 `messages_to_text` 的预算截断，不足以回答
+    // 「压缩前到底写了什么」。
     //
     // 失败只 warn：归档是增强项，压缩本身是防止请求撞穿窗口的必要动作。
     let archived_hash = match cas {
@@ -1559,61 +1589,203 @@ fn prior_summary_map_excerpt(messages: &[Message]) -> Option<String> {
     (!excerpt.is_empty()).then_some(excerpt)
 }
 
+/// 无前缀路径摘要输入的默认总预算（字符数）。调用点能拿到窗口时按
+/// 窗口 50% 换算（见 `compact_session_full`），这里是拿不到窗口时的兜底。
+#[allow(dead_code)] // 由 messages_to_text 兜底入口使用（见下）
+const SUMMARY_INPUT_DEFAULT_BUDGET_CHARS: usize = 48_000;
+
+/// 摘要输入里一个块的类别：决定它在总预算分配中的权重与单块天花板。
+/// C-M1: 此前是写死的正文 600 字 / 工具结果 400 字 / ToolUse 参数整段
+/// 丢弃——一条 5000 字的用户长指令进摘要只剩头 600 字，后 88% 在摘要
+/// 生成前就已丢失，且只发生在无前缀复用的第三方网关路径上。
+#[derive(Clone, Copy)]
+enum SummaryBlockKind {
+    /// 用户真实发言：信息密度最高，权重最高。
+    UserText,
+    AssistantText,
+    Thinking,
+    ToolResult,
+    ToolUse,
+}
+
+impl SummaryBlockKind {
+    fn weight(self) -> usize {
+        match self {
+            SummaryBlockKind::UserText => 4,
+            SummaryBlockKind::AssistantText => 2,
+            SummaryBlockKind::Thinking => 2,
+            SummaryBlockKind::ToolResult => 1,
+            SummaryBlockKind::ToolUse => 1,
+        }
+    }
+
+    fn ceiling(self) -> usize {
+        match self {
+            SummaryBlockKind::UserText => 32_000,
+            SummaryBlockKind::AssistantText | SummaryBlockKind::Thinking => 16_000,
+            SummaryBlockKind::ToolResult => 8_000,
+            SummaryBlockKind::ToolUse => 1_000,
+        }
+    }
+}
+
+/// 从 ToolUse 参数里挑关键字段进摘要：文件路径 / 命令 / 搜索词是摘要里
+/// 「做过什么」的骨架，其余参数（大段 content 等）不进。
+fn tool_use_summary(name: &str, input: &serde_json::Value) -> String {
+    let mut keys = Vec::new();
+    for key in ["file_path", "command", "path", "pattern", "query", "url"] {
+        if let Some(value) = input.get(key).and_then(|v| v.as_str()) {
+            if !value.is_empty() {
+                keys.push(format!("{key}={value}"));
+            }
+        }
+    }
+    if keys.is_empty() {
+        format!("[工具调用: {name}]")
+    } else {
+        format!("[工具调用: {name} {}]", keys.join(" "))
+    }
+}
+
+/// 默认预算入口：生产调用点已改走 `messages_to_text_with_budget` 并传
+/// 窗口预算，本函数保留给测试与无窗口上下文的兜底。
+#[allow(dead_code)]
 fn messages_to_text(messages: &[Message]) -> String {
-    messages
-        .iter()
-        .map(|m| {
-            let role = match m.role {
-                Role::User => "用户",
-                Role::Assistant => "助手",
-            };
-            let parts: Vec<String> = m
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => {
-                        // 跳过历史中残留的规约文件 <system-reminder> 块（旧版本注入
-                        // 到 user 消息的遗留），避免摘要里混入记忆文件碎片。
-                        if text.contains("<system-reminder>") {
-                            None
-                        } else {
-                            Some(crate::textutil::truncate_chars(text, 600, true))
+    messages_to_text_with_budget(messages, SUMMARY_INPUT_DEFAULT_BUDGET_CHARS)
+}
+
+/// 两遍渲染：先收集每块的原文与类别，按「权重 × 原长」把总预算
+/// （`budget_chars`，约窗口 50%）按比例分给每一块，再逐块截断渲染。
+/// 总量没超预算时每块只受类别天花板约束，不再被固定 600/400 一刀切。
+fn messages_to_text_with_budget(messages: &[Message], budget_chars: usize) -> String {
+    struct RawBlock {
+        kind: SummaryBlockKind,
+        prefix: String,
+        text: String,
+    }
+    let mut per_message: Vec<(&str, Vec<RawBlock>)> = Vec::with_capacity(messages.len());
+    let mut weighted_total: usize = 0;
+    for m in messages {
+        let role = match m.role {
+            Role::User => "用户",
+            Role::Assistant => "助手",
+        };
+        let mut blocks = Vec::new();
+        for b in &m.content {
+            match b {
+                ContentBlock::Text { text } => {
+                    // 跳过历史中残留的规约文件 system-reminder 块（旧版本注入
+                    // 到 user 消息的遗留），避免摘要里混入记忆文件碎片。
+                    if text.contains("<system-reminder>") {
+                        continue;
+                    }
+                    let kind = if m.role == Role::User {
+                        SummaryBlockKind::UserText
+                    } else {
+                        SummaryBlockKind::AssistantText
+                    };
+                    weighted_total += text.chars().count() * kind.weight();
+                    blocks.push(RawBlock {
+                        kind,
+                        prefix: String::new(),
+                        text: text.clone(),
+                    });
+                }
+                ContentBlock::ToolUse { name, input, .. } => {
+                    let text = tool_use_summary(name, input);
+                    let kind = SummaryBlockKind::ToolUse;
+                    weighted_total += text.chars().count() * kind.weight();
+                    blocks.push(RawBlock {
+                        kind,
+                        prefix: String::new(),
+                        text,
+                    });
+                }
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    let prefix = if *is_error {
+                        "[工具错误] "
+                    } else {
+                        "[工具输出] "
+                    };
+                    match content {
+                        ToolResultContent::Blocks(_) => blocks.push(RawBlock {
+                            kind: SummaryBlockKind::ToolResult,
+                            prefix: "[复杂内容]".to_string(),
+                            text: String::new(),
+                        }),
+                        ToolResultContent::Text(t) => {
+                            let kind = SummaryBlockKind::ToolResult;
+                            weighted_total += t.chars().count() * kind.weight();
+                            blocks.push(RawBlock {
+                                kind,
+                                prefix: prefix.to_string(),
+                                text: t.clone(),
+                            });
+                        }
+                        ToolResultContent::Parts(_) => {
+                            let t = content.display_text();
+                            let kind = SummaryBlockKind::ToolResult;
+                            weighted_total += t.chars().count() * kind.weight();
+                            blocks.push(RawBlock {
+                                kind,
+                                prefix: prefix.to_string(),
+                                text: t,
+                            });
                         }
                     }
-                    ContentBlock::ToolUse { name, .. } => Some(format!("[工具调用: {name}]")),
-                    ContentBlock::ToolResult {
-                        content, is_error, ..
-                    } => {
-                        let text = match content {
-                            ToolResultContent::Text(t) => {
-                                crate::textutil::truncate_chars(t, 400, true)
-                            }
-                            ToolResultContent::Parts(_) => {
-                                crate::textutil::truncate_chars(&content.display_text(), 400, true)
-                            }
-                            ToolResultContent::Blocks(_) => "[复杂内容]".to_string(),
-                        };
-                        let prefix = if *is_error {
-                            "[工具错误]"
-                        } else {
-                            "[工具输出]"
-                        };
-                        Some(format!("{prefix} {text}"))
+                }
+                ContentBlock::Image { .. } => blocks.push(RawBlock {
+                    kind: SummaryBlockKind::ToolResult,
+                    prefix: "[图片]".to_string(),
+                    text: String::new(),
+                }),
+                // 思考内容进摘要：推理链是模型续跑的语言锚点，压缩时丢弃会让
+                // 后续轮次重新起跑（既丢失已付出的推理，也让输出语言漂移）。
+                ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty() => {
+                    let kind = SummaryBlockKind::Thinking;
+                    weighted_total += thinking.chars().count() * kind.weight();
+                    blocks.push(RawBlock {
+                        kind,
+                        prefix: "[思考] ".to_string(),
+                        text: thinking.clone(),
+                    });
+                }
+                // 加密的 redacted 块没有可读内容，只能占位。
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => blocks
+                    .push(RawBlock {
+                        kind: SummaryBlockKind::Thinking,
+                        prefix: "[思考]".to_string(),
+                        text: String::new(),
+                    }),
+            }
+        }
+        per_message.push((role, blocks));
+    }
+
+    // 第二遍：按份额截断渲染。份额下限 200 字，避免长会话里每块被分到
+    // 个位数而全军覆没；总量未超预算时份额自然 ≥ 原长，只剩天花板生效。
+    per_message
+        .iter()
+        .map(|(role, blocks)| {
+            let parts: Vec<String> = blocks
+                .iter()
+                .map(|block| {
+                    if block.text.is_empty() {
+                        return block.prefix.clone();
                     }
-                    ContentBlock::Image { .. } => Some("[图片]".to_string()),
-                    // 思考内容进摘要：推理链是模型续跑的语言锚点，压缩时丢弃会让
-                    // 后续轮次重新起跑（既丢失已付出的推理，也让输出语言漂移）。
-                    // 长思考按 truncate_chars 截断，避免摘要被单轮 reasoning 撑爆。
-                    ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty() => {
-                        Some(format!(
-                            "[思考] {}",
-                            crate::textutil::truncate_chars(thinking, 400, true)
-                        ))
-                    }
-                    // 加密的 redacted 块没有可读内容，只能占位。
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-                        Some("[思考]".to_string())
-                    }
+                    let len = block.text.chars().count();
+                    let share = (budget_chars * len * block.kind.weight())
+                        .checked_div(weighted_total)
+                        .map(|share| share.max(200))
+                        .unwrap_or(len);
+                    let cap = share.min(block.kind.ceiling());
+                    format!(
+                        "{}{}",
+                        block.prefix,
+                        crate::textutil::truncate_chars(&block.text, cap, true)
+                    )
                 })
                 .collect();
             format!("[{role}]: {}", parts.join(" | "))
@@ -1664,13 +1836,45 @@ mod tests {
         assert!(text.contains("改完了"), "普通文本不能被挤掉: {text}");
     }
 
-    /// 长 reasoning 截断到 400 字符，避免单轮思考把摘要撑爆。
+    /// 长 reasoning 在总预算吃紧时按份额截断，避免单轮思考把摘要撑爆。
+    /// （C-M1 后截断由总预算驱动：预算充足时 2000 字 thinking 不再被
+    /// 固定 400 字一刀切——这正是本次改动要消除的保真损耗。）
     #[test]
     fn long_thinking_is_truncated_in_compaction_text() {
         let long = "思".repeat(2000);
-        let text = messages_to_text(&[assistant_with_thinking(&long)]);
+        let text = messages_to_text_with_budget(&[assistant_with_thinking(&long)], 600);
         assert!(text.contains('…'), "超长 thinking 应被截断: {text}");
         assert!(text.chars().count() < 2000, "截断未生效");
+        // 预算充足时同一段 thinking 应完整保留。
+        let full = messages_to_text(&[assistant_with_thinking(&long)]);
+        assert!(!full.contains('…'), "预算充足时不应截断: {full}");
+    }
+
+    /// C-M1: 长用户指令在默认预算下应基本完整进摘要，ToolUse 要带关键参数。
+    #[test]
+    fn long_user_text_and_tool_params_survive_summary_input() {
+        let long_instruction = "请".repeat(3_000);
+        let msgs = vec![
+            user_text(&long_instruction),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "t1".to_string(),
+                    name: "Read".to_string(),
+                    input: serde_json::json!({"file_path": "crates/core/src/compact.rs"}),
+                }],
+            },
+        ];
+        let text = messages_to_text(&msgs);
+        assert!(
+            text.chars().count() > 3_000,
+            "3000 字用户指令不应被砍到 600 字: {}",
+            text.chars().count()
+        );
+        assert!(
+            text.contains("file_path=crates/core/src/compact.rs"),
+            "ToolUse 关键参数应进摘要: {text}"
+        );
     }
 
     /// 空 thinking 与 redacted 块只留占位，不产生空段。
@@ -2855,6 +3059,21 @@ mod tests {
         assert_eq!(tokens, 150, "100 CJK chars 应估 150 tokens");
     }
 
+    /// C-H1: 谚文/西里尔等高密度脚本不得再按 0.33 token/字低估。
+    #[test]
+    fn estimate_text_tokens_counts_high_density_scripts() {
+        for text in ["가".repeat(100), "Ж".repeat(100), "ก".repeat(100)] {
+            let tokens = estimate_text_tokens(&text);
+            assert!(
+                tokens >= 100,
+                "100 个高密度脚本字符应估 ≥100 tokens，实际 {tokens}"
+            );
+        }
+        // emoji 序列同样走高密度档（旧口径 100 个 emoji 只估 ~33+）。
+        let tokens = estimate_text_tokens(&"😀".repeat(100));
+        assert!(tokens >= 100, "emoji 应按高密度估，实际 {tokens}");
+    }
+
     /// 与 `StaticSummaryProvider` 相同，但返回非零 usage —— 用于验证压缩的
     /// LLM 往返确实被计入 Session 计数器。
     struct UsageSummaryProvider;
@@ -3413,7 +3632,8 @@ mod tests {
         assert_eq!(audit.calibrated_total(0.5), 20_050 + 32_000);
     }
 
-    /// 校准系数被 clamp 在 `[0.5, 2.0]`：超出这个区间几乎一定意味着端点
+    /// 校准系数被 clamp 在 `[0.4, 3.0]`（C-H1 放宽：旧上限 2.0 会把高密度
+    /// 脚本的真实低估偏差也截掉）；超出这个区间几乎一定意味着端点
     /// 上报口径不同（把 cache 算进了 prompt、或干脆编数），照单全收会让
     /// 压缩阈值漂到不可预期的位置。
     #[test]
@@ -3428,8 +3648,8 @@ mod tests {
             reclaimable_tool_result_tokens: 0,
             ..Default::default()
         };
-        assert_eq!(audit.calibrated_total(9.9), 80_000);
-        assert_eq!(audit.calibrated_total(0.01), 20_000);
+        assert_eq!(audit.calibrated_total(9.9), 120_000);
+        assert_eq!(audit.calibrated_total(0.01), 16_000);
     }
 
     /// 面板各明细行之和必须等于合计行——用户把各行加起来得得到同一个数，

@@ -11,6 +11,9 @@ use wyj_core::tool::{Tool, ToolContext, ToolResult};
 
 const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 200_000;
+/// C-M2: 单行渲染上限（字节）。minified JS/JSON 常是单个超长行，只按行数
+/// 切片挡不住它整段灌进上下文。
+const MAX_LINE_BYTES: usize = 8_000;
 /// 图片原始字节上限（Anthropic API 单图 base64 后约 5MB 限制）
 const MAX_IMAGE_BYTES: usize = 3_750_000;
 
@@ -147,9 +150,37 @@ impl Tool for ReadTool {
         // 越界请求虽然完成了底层 I/O，但模型没有看到文件内容，不能视为已读。
         self.tracker.mark_read(&path.to_string_lossy());
 
+        // C-M2: 上限作用于**本次返回的切片**，与 offset/limit 无关——此前
+        // 字节检查带 `offset.is_none() && limit.is_none()` 条件，模型随便带
+        // 一个 limit 就能绕过，单行长文件可全文灌入。这里逐行渲染时同时
+        // 卡单行长度与总字节数，超限明确提示分段读，而不是静默全量返回。
         let mut out = String::new();
+        let mut slice_truncated = false;
         for (i, line) in lines[start..end].iter().enumerate() {
-            out.push_str(&format!("{}\t{}\n", start + i + 1, line));
+            let rendered = if line.len() > MAX_LINE_BYTES {
+                let boundary = (0..=MAX_LINE_BYTES)
+                    .rev()
+                    .find(|&b| line.is_char_boundary(b))
+                    .unwrap_or(0);
+                format!(
+                    "{}…[该行过长，已截断 {} 字节]",
+                    &line[..boundary],
+                    line.len() - boundary
+                )
+            } else {
+                (*line).to_string()
+            };
+            let row = format!("{}\t{}\n", start + i + 1, rendered);
+            if out.len() + row.len() > MAX_BYTES {
+                slice_truncated = true;
+                break;
+            }
+            out.push_str(&row);
+        }
+        if slice_truncated {
+            out.push_str(&format!(
+                "\n（输出超过 {MAX_BYTES} 字节上限已截断，请用 offset/limit 分段读取）"
+            ));
         }
 
         if end < total {
@@ -213,6 +244,32 @@ mod tests {
             !tracker.has_read(&path.to_string_lossy()),
             "越界请求没有向模型返回文件内容，不应解锁后续 Edit/Write"
         );
+    }
+
+    /// C-M2: 带 limit 也不能绕过字节上限——单行超长文件必须被截断。
+    #[tokio::test]
+    async fn huge_single_line_is_capped_even_with_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("minified.txt");
+        tokio::fs::write(&path, "x".repeat(500_000)).await.unwrap();
+
+        let tool = ReadTool::new(crate::write::ReadTracker::default());
+        let result = tool
+            .run(
+                serde_json::json!({"file_path": path, "limit": 1}),
+                &TestContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error);
+        assert!(
+            result.content.len() < 20_000,
+            "单行输出必须被单行上限截断，实际 {} 字节",
+            result.content.len()
+        );
+        assert!(result.content.contains("该行过长，已截断"));
     }
 
     #[tokio::test]
