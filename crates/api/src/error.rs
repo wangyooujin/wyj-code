@@ -95,17 +95,24 @@ impl ProviderError {
             429 => ProviderErrorKind::RateLimited,
             529 => ProviderErrorKind::Overloaded,
             500..=599 => ProviderErrorKind::Overloaded,
-            // 各家 400 正文差异很大，只 match 前三句会漏掉 Anthropic 官方
-            // 的 "prompt is too long: 250000 tokens > 200000 maximum"——它一句
-            // 都不含，会掉进下面的 `is_client_error` 被误判成普通 InvalidRequest，
-            // 于是 wyj-code 既不强制压缩也不提示，只能把 400 抛给用户。
+            // 各家 400 正文差异很大，只 match 前几句会漏掉：
+            // - Anthropic 官方 "prompt is too long: N tokens > M maximum"
+            // - Strata "request exceeds the context window: the prompt (N tokens)
+            //   leaves X of the Y-token context, fewer than the Z an answer needs"
+            // 这两句都不含旧表的 "context length" / "maximum context" /
+            // "too many tokens"，会掉进 `is_client_error` 被误判成普通
+            // InvalidRequest，于是 agent 层既不强制压缩也不提示，只能把 400
+            // 抛给用户。
             _ if lower.contains("context length")
                 || lower.contains("maximum context")
                 || lower.contains("too many tokens")
                 || lower.contains("prompt is too long")
                 || lower.contains("context_length_exceeded")
                 || lower.contains("input is too long")
-                || lower.contains("reduce the length") =>
+                || lower.contains("reduce the length")
+                || lower.contains("exceeds the context window")
+                || lower.contains("exceeds the context")
+                || lower.contains("shorten the conversation") =>
             {
                 ProviderErrorKind::ContextLengthExceeded
             }
@@ -196,6 +203,17 @@ mod tests {
     fn openai_maximum_context_length_is_classified_as_context_overflow() {
         let headers = reqwest::header::HeaderMap::new();
         let body = r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens."}}"#;
+        let error = ProviderError::from_http(reqwest::StatusCode::BAD_REQUEST, &headers, body);
+        assert_eq!(error.kind, ProviderErrorKind::ContextLengthExceeded);
+    }
+
+    /// 回归：Strata 的超限文案说的是 "exceeds the context window" / "Shorten
+    /// the conversation"，不含旧表任一关键词。漏匹配时 UI 会直接抛
+    /// `InvalidRequest:`，强制压缩路径永远进不去。
+    #[test]
+    fn strata_exceeds_context_window_is_classified_as_context_overflow() {
+        let headers = reqwest::header::HeaderMap::new();
+        let body = r#"{"error":{"message":"request exceeds the context window: the prompt (72317 tokens) leaves 763 of the 73088-token context, fewer than the 1024 an answer needs; Strata never truncates requests. Shorten the conversation, or send max_tokens 763 or less"}}"#;
         let error = ProviderError::from_http(reqwest::StatusCode::BAD_REQUEST, &headers, body);
         assert_eq!(error.kind, ProviderErrorKind::ContextLengthExceeded);
     }
