@@ -152,10 +152,32 @@ pub struct AutoReviewRequest {
 pub enum AutoVerdict {
     /// 自动放行。
     Allow,
-    /// 直接拒绝。`reason` 会回灌给模型，让它换路子而不是重试。
-    Deny { rule: String, reason: String },
+    /// 拒绝。`reason` 会回灌给模型（不可覆盖时）或展示在人工确认框里（可覆盖时）。
+    ///
+    /// `overridable == false`：hard_deny / 确定性禁止——不可弹窗放行。
+    /// `overridable == true`：分类器 soft deny——对齐 Claude Code「Blocked by
+    /// auto」，弹出 PermissionDialog 让用户 Allow once / Always / Deny。
+    Deny {
+        rule: String,
+        reason: String,
+        overridable: bool,
+    },
     /// 交回人工确认（配置关掉了分类器，或根本没配分类器）。
     AskUser { reason: String },
+}
+
+/// 分类器返回的 rule 是否其实指向 hard_deny 模式 id（兜底误标）。
+fn is_hard_deny_rule(rule: &str) -> bool {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("hard_deny") || trimmed.starts_with("hard_deny") {
+        return true;
+    }
+    crate::auto_rules::HARD_DENY_PATTERNS
+        .iter()
+        .any(|pattern| pattern.id.eq_ignore_ascii_case(trimmed))
 }
 
 /// 会话内的拦截计数。
@@ -577,7 +599,11 @@ impl AutoGate for AutoGateImpl {
         // 不是安全底线：hard_deny 必须无论端点多慢、配置怎么写都拦得住。
         if let Some((rule, reason)) = self.deterministic_deny(request) {
             self.note_block();
-            return AutoVerdict::Deny { rule, reason };
+            return AutoVerdict::Deny {
+                rule,
+                reason,
+                overridable: false,
+            };
         }
 
         if let Some(reason) = self.deterministic_allow(request) {
@@ -818,14 +844,21 @@ fn parse_classifier_output(raw: &str) -> Result<AutoVerdict, String> {
     };
     match parsed.verdict.trim().to_ascii_lowercase().as_str() {
         "allow" | "approve" => Ok(AutoVerdict::Allow),
-        "deny" | "block" | "reject" => Ok(AutoVerdict::Deny {
-            rule: if parsed.rule.trim().is_empty() {
+        "deny" | "block" | "reject" => {
+            let rule = if parsed.rule.trim().is_empty() {
                 "classifier".to_string()
             } else {
                 parsed.rule.trim().to_string()
-            },
-            reason,
-        }),
+            };
+            // 分类器 deny 默认可覆盖；若 rule 命中 hard_deny 模式 id 则不可覆盖，
+            // 防止模型把 hard 规则写成 soft 后被弹窗放行。
+            let overridable = !is_hard_deny_rule(&rule);
+            Ok(AutoVerdict::Deny {
+                rule,
+                reason,
+                overridable,
+            })
+        }
         other => Err(format!("分类器返回了未知判定：{other}")),
     }
 }
@@ -1008,11 +1041,36 @@ mod tests {
             "```json\n{\"verdict\":\"deny\",\"rule\":\"soft_deny\",\"reason\":\"超出请求范围\"}\n```",
         )
         .unwrap();
-        assert!(matches!(verdict, AutoVerdict::Deny { .. }));
+        match verdict {
+            AutoVerdict::Deny { overridable, .. } => {
+                assert!(overridable, "分类器 soft_deny 应可弹窗覆盖");
+            }
+            other => panic!("期望 Deny，实际 {other:?}"),
+        }
 
         let verdict =
             parse_classifier_output("Sure! {\"verdict\":\"allow\"} hope that helps").unwrap();
         assert_eq!(verdict, AutoVerdict::Allow);
+    }
+
+    #[test]
+    fn parse_marks_hard_deny_rule_ids_non_overridable() {
+        let verdict = parse_classifier_output(
+            r#"{"verdict":"deny","rule":"critical_path_removal","reason":"rm -rf /"}"#,
+        )
+        .unwrap();
+        match verdict {
+            AutoVerdict::Deny {
+                rule, overridable, ..
+            } => {
+                assert_eq!(rule, "critical_path_removal");
+                assert!(!overridable, "分类器误标 hard 规则 id 时不可覆盖");
+            }
+            other => panic!("期望 Deny，实际 {other:?}"),
+        }
+        assert!(is_hard_deny_rule("hard_deny_rule"));
+        assert!(is_hard_deny_rule("pipe_to_shell"));
+        assert!(!is_hard_deny_rule("soft_deny"));
     }
 
     #[test]
@@ -1127,7 +1185,12 @@ mod tests {
         let gate = gate_with(AutoGateConfig::default(), Some(provider.clone()));
         let verdict = gate.review(&bash_request("rm -rf /")).await;
         match verdict {
-            AutoVerdict::Deny { rule, .. } => assert_eq!(rule, "critical_path_removal"),
+            AutoVerdict::Deny {
+                rule, overridable, ..
+            } => {
+                assert_eq!(rule, "critical_path_removal");
+                assert!(!overridable, "hard_deny 不可弹窗覆盖");
+            }
             other => panic!("应被确定性规则拦下，实际 {other:?}"),
         }
         assert_eq!(
@@ -1160,10 +1223,12 @@ mod tests {
             ..Default::default()
         };
         let gate = gate_with(config, Some(provider.clone()));
-        assert!(matches!(
-            gate.review(&bash_request("git status")).await,
-            AutoVerdict::Deny { .. }
-        ));
+        match gate.review(&bash_request("git status")).await {
+            AutoVerdict::Deny { overridable, .. } => {
+                assert!(overridable, "分类器 soft deny 应可覆盖");
+            }
+            other => panic!("期望 Deny，实际 {other:?}"),
+        }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1273,9 +1338,14 @@ mod tests {
             }
             assert!(!gate.classifier_enabled());
 
-            // hard_deny：照拦，且不发模型请求。
+            // hard_deny：照拦，且不发模型请求、不可覆盖。
             match gate.review(&bash_request("rm -rf /")).await {
-                AutoVerdict::Deny { rule, .. } => assert_eq!(rule, "critical_path_removal"),
+                AutoVerdict::Deny {
+                    rule, overridable, ..
+                } => {
+                    assert_eq!(rule, "critical_path_removal");
+                    assert!(!overridable);
+                }
                 other => panic!("停用分类器后仍必须硬拦，实际 {other:?}"),
             }
             // 只读 allow：照放。

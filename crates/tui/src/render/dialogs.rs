@@ -71,11 +71,20 @@ pub(super) fn draw_enter_plan_dialog(f: &mut Frame, dlg: &EnterPlanDialog, area:
 /// 计算浮层 Rect、不再用 `Clear`——它高频出现在几乎每次 Edit/Write/Bash 调用，
 /// 走全屏浮层切换会非常闪烁。
 pub(super) fn draw_permission_dialog(f: &mut Frame, dlg: &PermissionDialog, area: Rect) {
+    let blocked = dlg
+        .block_reason
+        .as_ref()
+        .is_some_and(|reason| !reason.trim().is_empty());
+    let title_key = if blocked {
+        "dialog.permission_blocked_title"
+    } else {
+        "dialog.permission_title"
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Theme::permission_dialog())
         .title(Span::styled(
-            wyj_i18n::tr("dialog.permission_title"),
+            wyj_i18n::tr(title_key),
             Theme::permission_dialog(),
         ));
 
@@ -95,8 +104,19 @@ pub(super) fn draw_permission_dialog(f: &mut Frame, dlg: &PermissionDialog, area
             Theme::border(),
         )),
         Line::from(Span::raw(preview)),
-        Line::from(""),
     ];
+    if let Some(reason) = dlg.block_reason.as_ref().filter(|r| !r.trim().is_empty()) {
+        let reason_preview = truncate_chars(reason, max_w.saturating_mul(2).max(40));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}{}",
+                wyj_i18n::tr("dialog.permission_blocked_reason_label"),
+                reason_preview
+            ),
+            Theme::warning(),
+        )));
+    }
+    lines.push(Line::from(""));
     for (index, (_, label_key)) in dlg.choices().iter().enumerate() {
         lines.push(choice_row(
             index == dlg.selected,

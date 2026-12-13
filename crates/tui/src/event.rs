@@ -23,10 +23,12 @@ pub enum AgentEvent {
         is_error: bool,
         elapsed_secs: f64,
     },
-    /// 逐调用工具权限确认请求（含 oneshot 决策通道）
+    /// 逐调用工具权限确认请求（含 oneshot 决策通道）。
+    /// `block_reason` 有值时表示自动模式 soft deny，需在确认框展示拦截原因。
     ToolPermissionRequest {
         tool_name: String,
         action_summary: String,
+        block_reason: Option<String>,
         response_tx: tokio::sync::oneshot::Sender<wyj_tools::PermissionDecision>,
     },
     /// Agent 一轮完成。

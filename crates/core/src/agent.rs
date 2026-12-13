@@ -4111,6 +4111,9 @@ impl Agent {
         }
         let summary = t.action_summary(input);
         let gate = ctx.auto_gate().cloned();
+        // 确认框展示用；soft deny 的 reason 在用户拒绝时还会拼进回灌文案。
+        let mut dialog_reason: Option<String> = None;
+        let mut soft_deny_reason: Option<String> = None;
         if auto {
             // 没装闸门 = auto 模式退化。此时**不能**当作"自动放行"——
             // `ToolCtx::confirm_tool` 在 Auto 下会走真实弹窗，无 UI 通道时
@@ -4144,16 +4147,39 @@ impl Agent {
                     self.grant_for_turn(name, input);
                     return Ok(());
                 }
-                crate::auto_mode::AutoVerdict::Deny { reason, .. } => return Err(reason),
+                crate::auto_mode::AutoVerdict::Deny {
+                    reason,
+                    overridable: false,
+                    ..
+                } => return Err(reason),
+                crate::auto_mode::AutoVerdict::Deny {
+                    reason,
+                    overridable: true,
+                    ..
+                } => {
+                    // 分类器 soft deny：对齐 Claude Code「Blocked by auto」——
+                    // 不静默失败让模型去聊天里要用户打字授权，而是弹窗让人点选。
+                    tracing::debug!(tool = name, %reason, "auto 闸门 soft deny，交回人工确认");
+                    soft_deny_reason = Some(reason.clone());
+                    dialog_reason = Some(reason);
+                }
                 crate::auto_mode::AutoVerdict::AskUser { reason } => {
                     tracing::debug!(tool = name, %reason, "auto 闸门交回人工确认");
+                    dialog_reason = Some(reason);
                 }
             }
         }
-        if !ctx.confirm_tool(name, &summary).await {
-            return Err(ctx
-                .confirm_denial_reason(name)
-                .unwrap_or_else(|| USER_DENIED_REASON.to_string()));
+        if !ctx
+            .confirm_tool_with_reason(name, &summary, dialog_reason.as_deref())
+            .await
+        {
+            return Err(ctx.confirm_denial_reason(name).unwrap_or_else(|| {
+                if let Some(reason) = soft_deny_reason {
+                    format!("{USER_DENIED_REASON}（自动模式拦截原因：{reason}）")
+                } else {
+                    USER_DENIED_REASON.to_string()
+                }
+            }));
         }
         // 用户批准后必须通知闸门清空连续计数，否则闸门仍认为「刚刚连撞」。
         //

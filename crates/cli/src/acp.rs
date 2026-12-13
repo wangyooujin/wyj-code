@@ -862,6 +862,7 @@ async fn permission_bridge(
             UiAskRequest::ToolPermission {
                 tool_name,
                 action_summary,
+                block_reason,
                 response_tx,
             } => {
                 let result = match state.as_deref() {
@@ -872,6 +873,7 @@ async fn permission_bridge(
                             &session_id,
                             &tool_name,
                             &action_summary,
+                            block_reason.as_deref(),
                         )
                         .await
                     }
@@ -888,6 +890,7 @@ async fn permission_bridge(
                             &session_id,
                             "ExitPlanMode",
                             "Switch from plan mode to execution mode",
+                            None,
                         )
                         .await
                     }
@@ -915,6 +918,7 @@ async fn request_permission(
     session_id: &str,
     tool_name: &str,
     action_summary: &str,
+    block_reason: Option<&str>,
 ) -> PermissionDecision {
     let id = format!(
         "wyj-permission-{}",
@@ -927,10 +931,14 @@ async fn request_permission(
         .lock()
         .unwrap()
         .insert(request_key.clone(), tx);
+    let title = match block_reason.filter(|reason| !reason.trim().is_empty()) {
+        Some(reason) => format!("{action_summary}\n[blocked by auto] {reason}"),
+        None => action_summary.to_string(),
+    };
     emitter.emit(SessionEvent::PermissionRequested {
         request_id: id.clone(),
         tool_name: tool_name.to_string(),
-        action_summary: action_summary.to_string(),
+        action_summary: title.clone(),
         one_shot_only: false,
     });
     let request = json!({
@@ -941,7 +949,7 @@ async fn request_permission(
             "sessionId": session_id,
             "toolCall": {
                 "toolCallId": format!("permission-{tool_name}"),
-                "title": action_summary,
+                "title": title,
                 "kind": tool_kind(tool_name),
                 "status": "pending"
             },

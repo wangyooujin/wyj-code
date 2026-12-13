@@ -1032,7 +1032,11 @@ quit:
 
 dialog:
   permission_title: " ⚑ 权限确认 "
+  permission_blocked_title: " ⚑ 自动模式已拦截 "
+  permission_blocked_reason_label: "原因: "
   permission_tool_label: "工具: "
+  permission_always_allowed: "已始终允许工具 `{tool}`（已记入本项目）。"
+  permission_denied_notice: "已拒绝工具 `{tool}` 的执行。"
   permission_hint: "  ↑↓ 选择  Enter 确认  Esc 拒绝"
   session_conflict_title: "会话正被另一个 wyj-code 进程使用"
   session_conflict_body: "会话 {id} 正被进程 {pid} 使用。在此恢复意味着两个实例写同一个文件 —— 谁后保存谁覆盖谁。"

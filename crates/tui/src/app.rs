@@ -644,6 +644,8 @@ pub struct PermissionDialog {
     pub tool_name: String,
     /// 操作摘要（bash 命令 / 目标文件），展示在对话框正文
     pub action_summary: String,
+    /// 自动模式 soft deny 的拦截原因（Blocked by auto）；普通确认时为 None
+    pub block_reason: Option<String>,
     /// 决策回传通道（AllowOnce / AllowAlways / Deny）
     pub response_tx: tokio::sync::oneshot::Sender<wyj_tools::PermissionDecision>,
     /// ↑↓ 选中的选项下标（对应 [`Self::choices`]）
@@ -688,9 +690,19 @@ impl PermissionDialog {
         action_summary: String,
         response_tx: tokio::sync::oneshot::Sender<wyj_tools::PermissionDecision>,
     ) -> Self {
+        Self::with_block_reason(tool_name, action_summary, None, response_tx)
+    }
+
+    pub fn with_block_reason(
+        tool_name: String,
+        action_summary: String,
+        block_reason: Option<String>,
+        response_tx: tokio::sync::oneshot::Sender<wyj_tools::PermissionDecision>,
+    ) -> Self {
         Self {
             tool_name,
             action_summary,
+            block_reason,
             response_tx,
             selected: 0,
         }
@@ -6078,11 +6090,13 @@ async fn tui_main(
                 UiAskRequest::ToolPermission {
                     tool_name,
                     action_summary,
+                    block_reason,
                     response_tx,
                 } => {
                     state.apply_agent_event(AgentEvent::ToolPermissionRequest {
                         tool_name,
                         action_summary,
+                        block_reason,
                         response_tx,
                     });
                 }
@@ -9071,14 +9085,14 @@ async fn tui_main(
                             if let Some(dlg) = state.permission_dialog.take() {
                                 let _ = dlg.response_tx.send(decision);
                                 if decision == PermissionDecision::AllowAlways {
-                                    state.messages.push(ChatMessage::system(format!(
-                                        "已始终允许工具 `{}`（已记入本项目）。",
-                                        dlg.tool_name
+                                    state.messages.push(ChatMessage::system(wyj_i18n::tr_fmt(
+                                        "dialog.permission_always_allowed",
+                                        &[("tool", &dlg.tool_name)],
                                     )));
                                 } else if decision == PermissionDecision::Deny {
-                                    state.messages.push(ChatMessage::system(format!(
-                                        "已拒绝工具 `{}` 的执行。",
-                                        dlg.tool_name
+                                    state.messages.push(ChatMessage::system(wyj_i18n::tr_fmt(
+                                        "dialog.permission_denied_notice",
+                                        &[("tool", &dlg.tool_name)],
                                     )));
                                 }
                             }

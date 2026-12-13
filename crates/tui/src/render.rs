@@ -1055,8 +1055,18 @@ fn bottom_panel_size(state: &AppState, area_height: u16) -> (u16, BottomPanel) {
     // 权限确认最优先：几乎每次 Edit/Write/Bash 调用都可能弹出，必须始终可立即
     // 响应，不能被其他面板挡住；固定 11 行，完全放得进底部常驻区（对齐
     // Claude Code Inline 模式——不再走全屏浮层，避免每次都触发全屏切换闪烁）。
-    if state.permission_dialog.is_some() {
-        return (11u16.min(area_height), BottomPanel::Permission);
+    if let Some(dlg) = &state.permission_dialog {
+        // soft deny 多一行拦截原因，给 13 行；普通确认仍 11 行。
+        let rows = if dlg
+            .block_reason
+            .as_ref()
+            .is_some_and(|reason| !reason.trim().is_empty())
+        {
+            13u16
+        } else {
+            11u16
+        };
+        return (rows.min(area_height), BottomPanel::Permission);
     }
     // 会话占用裁决排在权限框之后：权限框只可能在一轮工具调用中途出现，而占用框
     // 只在启动横幅那一瞬间存在，两者实际不会同框。万一真的重叠（`/resume` 撞上

@@ -151,11 +151,13 @@ impl AppState {
             AgentEvent::ToolPermissionRequest {
                 tool_name,
                 action_summary,
+                block_reason,
                 response_tx,
             } => {
-                self.permission_dialog = Some(PermissionDialog::new(
+                self.permission_dialog = Some(PermissionDialog::with_block_reason(
                     tool_name,
                     action_summary,
+                    block_reason,
                     response_tx,
                 ));
             }

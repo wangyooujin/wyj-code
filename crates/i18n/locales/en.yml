@@ -1037,7 +1037,11 @@ quit:
 
 dialog:
   permission_title: " ⚑ Permission Confirm "
+  permission_blocked_title: " ⚑ Blocked by auto mode "
+  permission_blocked_reason_label: "Reason: "
   permission_tool_label: "Tool: "
+  permission_always_allowed: "Always allowed tool `{tool}` (saved for this project)."
+  permission_denied_notice: "Denied tool `{tool}`."
   permission_hint: "  ↑↓ select  Enter confirm  Esc deny"
   session_conflict_title: "Session in use by another wyj-code process"
   session_conflict_body: "Session {id} is being used by process {pid}. Resuming it here means both instances write to the same file — whoever saves last overwrites the other."

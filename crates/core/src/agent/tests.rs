@@ -1855,14 +1855,79 @@ async fn auto_mode_memory_is_per_call_for_every_tool_except_bash() {
     );
 }
 
-/// 闸门拒给具体理由，回灌给模型的文案要带上它（模型据此换路子而不是重试）。
+/// soft deny：弹出确认框；用户批准则放行。
 #[tokio::test]
-async fn auto_mode_denial_carries_the_rule_reason() {
+async fn auto_mode_soft_deny_prompts_and_allow_continues() {
     let gate = Arc::new(RecordingGate {
         seen: std::sync::Mutex::new(Vec::new()),
         verdict: crate::auto_mode::AutoVerdict::Deny {
             rule: "soft_deny".to_string(),
             reason: "命中禁止规则：生产部署".to_string(),
+            overridable: true,
+        },
+    });
+    let agent = Agent::new(Arc::new(EndTurnProvider));
+    let ctx = AutoProbeCtx {
+        inner: PermissionProbeCtx::new(true),
+        gate,
+    };
+    let bash: Arc<dyn Tool> = Arc::new(GatedTool {
+        name: "Bash",
+        needs_permission: true,
+        runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    agent
+        .ensure_tool_permission("Bash", &bash, &serde_json::json!({ "path": "x" }), &ctx)
+        .await
+        .expect("用户批准 soft deny 后应放行");
+    assert_eq!(
+        ctx.inner.ask_count(),
+        1,
+        "分类器 soft deny 必须弹窗让用户覆盖"
+    );
+}
+
+/// soft deny：用户拒绝时回灌应带上拦截原因。
+#[tokio::test]
+async fn auto_mode_soft_deny_user_deny_carries_reason() {
+    let gate = Arc::new(RecordingGate {
+        seen: std::sync::Mutex::new(Vec::new()),
+        verdict: crate::auto_mode::AutoVerdict::Deny {
+            rule: "soft_deny".to_string(),
+            reason: "命中禁止规则：生产部署".to_string(),
+            overridable: true,
+        },
+    });
+    let agent = Agent::new(Arc::new(EndTurnProvider));
+    let ctx = AutoProbeCtx {
+        inner: PermissionProbeCtx::new(false),
+        gate,
+    };
+    let bash: Arc<dyn Tool> = Arc::new(GatedTool {
+        name: "Bash",
+        needs_permission: true,
+        runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let err = agent
+        .ensure_tool_permission("Bash", &bash, &serde_json::json!({ "path": "x" }), &ctx)
+        .await
+        .expect_err("用户拒绝 soft deny 覆盖必须阻断");
+    assert!(
+        err.contains("生产部署"),
+        "回灌给模型的理由应包含分类器给出的具体原因，实际: {err}"
+    );
+    assert_eq!(ctx.inner.ask_count(), 1, "soft deny 应先弹窗再拒绝");
+}
+
+/// hard deny：不可弹窗覆盖，直接失败。
+#[tokio::test]
+async fn auto_mode_hard_deny_skips_dialog() {
+    let gate = Arc::new(RecordingGate {
+        seen: std::sync::Mutex::new(Vec::new()),
+        verdict: crate::auto_mode::AutoVerdict::Deny {
+            rule: "critical_path_removal".to_string(),
+            reason: "命中禁止规则：删除关键路径".to_string(),
+            overridable: false,
         },
     });
     let agent = Agent::new(Arc::new(EndTurnProvider));
@@ -1878,12 +1943,12 @@ async fn auto_mode_denial_carries_the_rule_reason() {
     let err = agent
         .ensure_tool_permission("Bash", &bash, &serde_json::json!({ "path": "x" }), &ctx)
         .await
-        .expect_err("分类器拒绝必须阻断执行");
+        .expect_err("hard deny 必须阻断执行");
     assert!(
-        err.contains("生产部署"),
-        "回灌给模型的理由应包含分类器给出的具体原因，实际: {err}"
+        err.contains("关键路径"),
+        "回灌给模型的理由应包含 hard deny 原因，实际: {err}"
     );
-    assert_eq!(ctx.inner.ask_count(), 0, "分类器拒给不应再弹窗问人");
+    assert_eq!(ctx.inner.ask_count(), 0, "hard deny 不可弹窗覆盖");
 }
 
 /// 每轮都直接 EndTurn 的 provider（注入路由测试用）

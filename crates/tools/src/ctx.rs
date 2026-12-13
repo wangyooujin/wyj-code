@@ -76,10 +76,12 @@ pub enum UiAskRequest {
         reason: String,
         response_tx: tokio::sync::oneshot::Sender<bool>,
     },
-    /// 逐调用工具权限确认请求：tool_name 为工具名，action_summary 为操作摘要
+    /// 逐调用工具权限确认请求：tool_name 为工具名，action_summary 为操作摘要。
+    /// `block_reason` 有值时表示自动模式 soft deny（Blocked by auto），需展示拦截原因。
     ToolPermission {
         tool_name: String,
         action_summary: String,
+        block_reason: Option<String>,
         response_tx: tokio::sync::oneshot::Sender<PermissionDecision>,
     },
 }
@@ -388,8 +390,17 @@ impl ToolContext for ToolCtx {
     }
 
     async fn confirm_tool(&self, name: &str, summary: &str) -> bool {
+        self.confirm_tool_with_reason(name, summary, None).await
+    }
+
+    async fn confirm_tool_with_reason(
+        &self,
+        name: &str,
+        summary: &str,
+        block_reason: Option<&str>,
+    ) -> bool {
         // 弹窗面：
-        // - Auto：闸门判 AskUser（或没装闸门 / 分类器降级）才落到这里；
+        // - Auto：闸门判 AskUser / soft Deny（或没装闸门 / 分类器降级）才落到这里；
         // - Plan 的 Write/Edit：`evaluate` 对规划目录外的文档返回 Ask，必须弹窗
         //   后写入 `plan_document_grants`——此前这里对非 Auto 一律 `return true`，
         //   Ask 被 `is_allowed` 当成放行，任意 .md 可在 Plan 下无声写入。
@@ -423,6 +434,7 @@ impl ToolContext for ToolCtx {
         let req = UiAskRequest::ToolPermission {
             tool_name: name.to_string(),
             action_summary: summary.to_string(),
+            block_reason: block_reason.map(str::to_string),
             response_tx,
         };
         if tx.send(req).await.is_err() {

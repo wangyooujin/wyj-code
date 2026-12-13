@@ -115,6 +115,18 @@ pub trait ToolContext: Send + Sync {
     async fn confirm_tool(&self, _name: &str, _summary: &str) -> bool {
         false
     }
+    /// 带「自动模式拦截原因」的权限确认（soft deny / Blocked by auto）。
+    ///
+    /// 默认忽略 `block_reason` 并委托 [`Self::confirm_tool`]，这样既有 mock /
+    /// 探针只需覆盖 `confirm_tool`。TUI / ACP 的真实实现应把原因画进确认框。
+    async fn confirm_tool_with_reason(
+        &self,
+        name: &str,
+        summary: &str,
+        _block_reason: Option<&str>,
+    ) -> bool {
+        self.confirm_tool(name, summary).await
+    }
     /// [`Self::confirm_tool`] 拒绝时，向模型解释「为什么被拒」。
     ///
     /// 返回 `None` 表示「就是用户点的拒绝」——调用方回落到通用措辞。
