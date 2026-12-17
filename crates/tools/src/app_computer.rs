@@ -8,11 +8,13 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use wyj_api::types::{ToolDefinition, ToolResultPart};
 use wyj_computer::element::{ElementAction, ElementRef, TraversalBudget};
 use wyj_computer::target::WindowTarget;
+use wyj_config::PostActionObserve;
 use wyj_core::tool::{Tool, ToolContext, ToolResult};
 
 /// 一次 `list_elements` 留下的、动作侧需要的全部可 `Send` 观察信息。
@@ -69,9 +71,18 @@ pub struct AppComputerTool {
     /// 某 App/动作若曾在没有人类输入的情况下抢走前台，本会话立即熔断该
     /// 组合，避免同一种不兼容后台动作反复打扰用户。
     incompatible_actions: Mutex<HashSet<(String, String)>>,
-    /// 变更动作成功后是否自动附带一张窗口截图，见 [`Self::with_auto_screenshot`]。
-    auto_screenshot: Option<u32>,
-    /// 自上次截图以来的连续变更动作数，用于 `MAX_ACTIONS_WITHOUT_SCREENSHOT`。
+    /// 变更动作成功后的默认观测方式，见 [`Self::with_post_action_observe`]。
+    ///
+    /// `AppComputerTool::new` 默认为 [`PostActionObserve::None`]（opt-in），
+    /// 装配侧按 `[computer_use].post_action_observe` 写入。
+    post_action_observe: PostActionObserve,
+    /// `screenshot` / `both` 观测用的长边上限。
+    auto_screenshot_max_dim: u32,
+    /// 观测前短等（毫秒）。
+    settle_ms: u64,
+    /// `run_sequence` 硬上限。
+    run_sequence_max_steps: usize,
+    /// 自上次「真观察」（截图或 list_elements）以来的连续变更动作数。
     mutations_since_screenshot: Mutex<HashMap<u32, u32>>,
     /// 本次会话能否把截图真正送到模型眼前。
     ///
@@ -80,9 +91,11 @@ pub struct AppComputerTool {
     /// 消息）。`vision=false` 时附图不是「模型看到了画面」，而是「模型以为自己
     /// 看到了画面」，比不附更糟。
     image_channel: bool,
+    /// `run_sequence` 步间抑制末尾观测；用 Atomic 避免把整个工具锁死。
+    suppress_after_observe: AtomicBool,
 }
 
-/// 连续变更动作的上限。超过之后即使 `auto_screenshot` 关闭也强制附图一次。
+/// 连续变更动作的上限。超过之后即使观测模式是 `none` 也强制观察一次。
 ///
 /// 旧 `computer` 工具早就有这条保护（`computer.rs` 的
 /// `MAX_ACTIONS_WITHOUT_SCREENSHOT`），`app_computer` 从上线起一直缺。它防的
@@ -90,6 +103,17 @@ pub struct AppComputerTool {
 /// 完全不相干的地方才停下来问「为什么没反应」——那时已经无从回溯哪一步开始
 /// 偏的。
 const MAX_ACTIONS_WITHOUT_SCREENSHOT: u32 = 20;
+
+/// `run_sequence` 允许的变更动作。只读 / 等待 / 嵌套批处理一律拒绝。
+const SEQUENCE_MUTATION_ACTIONS: &[&str] = &[
+    "click",
+    "drag",
+    "show_menu",
+    "set_text",
+    "press_menu",
+    "key",
+    "scroll",
+];
 
 /// `wait` 动作的上限。
 ///
@@ -108,9 +132,13 @@ impl AppComputerTool {
             element_observations: Mutex::new(HashMap::new()),
             menu_tree_ids: Mutex::new(HashMap::new()),
             incompatible_actions: Mutex::new(HashSet::new()),
-            auto_screenshot: None,
+            post_action_observe: PostActionObserve::None,
+            auto_screenshot_max_dim: 960,
+            settle_ms: 200,
+            run_sequence_max_steps: 12,
             mutations_since_screenshot: Mutex::new(HashMap::new()),
             image_channel: true,
+            suppress_after_observe: AtomicBool::new(false),
         }
     }
 
@@ -123,7 +151,27 @@ impl AppComputerTool {
     /// OCR 文本，并在回执里说清楚这是能力边界。
     pub fn without_image_channel(mut self) -> Self {
         self.image_channel = false;
-        self.auto_screenshot = None;
+        // 截图观测在无通道时毫无意义；压成 elements，仍保留 AX 确认闭环。
+        self.post_action_observe = match self.post_action_observe {
+            PostActionObserve::Screenshot | PostActionObserve::Both => PostActionObserve::Elements,
+            other => other,
+        };
+        self
+    }
+
+    /// 设置变更后的默认观测模式（装配侧 / 测试用）。
+    pub fn with_post_action_observe(mut self, mode: PostActionObserve) -> Self {
+        self.post_action_observe = mode;
+        self
+    }
+
+    pub fn with_settle_ms(mut self, settle_ms: u64) -> Self {
+        self.settle_ms = settle_ms;
+        self
+    }
+
+    pub fn with_run_sequence_max_steps(mut self, max_steps: usize) -> Self {
+        self.run_sequence_max_steps = max_steps.max(1);
         self
     }
 
@@ -147,14 +195,21 @@ impl AppComputerTool {
         )
     }
 
-    /// 开启「变更动作后自动附带截图」，`max_dim` 为附图的长边像素上限。
+    /// 兼容旧装配：开启「变更后附图」观测（等价于 `post_action_observe =
+    /// screenshot`）。
     ///
-    /// 为什么这件事必须由工具自己做、而不是靠提示词要求模型「记得截图」：
+    /// 为什么观测必须由工具自己做、而不是靠提示词要求模型「记得截图」：
     /// 模型对「我刚刚做了什么」有强烈的一致性倾向，它更愿意相信自己的动作
-    /// 成功了，而不是主动去验证。让工具在回执里直接给出**动作之后的画面**，
+    /// 成功了，而不是主动去验证。让工具在回执里直接给出**动作之后的状态**，
     /// 是把验证从「模型的自觉」变成「协议的默认」。
     pub fn with_auto_screenshot(mut self, max_dim: u32) -> Self {
-        self.auto_screenshot = Some(max_dim);
+        self.post_action_observe = PostActionObserve::Screenshot;
+        self.auto_screenshot_max_dim = max_dim;
+        self
+    }
+
+    pub fn with_auto_screenshot_max_dim(mut self, max_dim: u32) -> Self {
+        self.auto_screenshot_max_dim = max_dim;
         self
     }
 
@@ -740,7 +795,11 @@ impl AppComputerTool {
             return error_result(error);
         }
         match action_result {
-            Ok(content) => self.with_after_screenshot(&current, content),
+            Ok(content) => self.with_after_observe(
+                &current,
+                content,
+                resolve_observe(input, self.post_action_observe),
+            ),
             Err(error) => error_result(error),
         }
     }
@@ -883,7 +942,11 @@ impl AppComputerTool {
             return error_result(error);
         }
         match action_result {
-            Ok(content) => self.with_after_screenshot(&target, content),
+            Ok(content) => self.with_after_observe(
+                &target,
+                content,
+                resolve_observe(input, self.post_action_observe),
+            ),
             Err(error) => error_result(error),
         }
     }
@@ -941,7 +1004,11 @@ impl AppComputerTool {
         if let Err(error) = action_result {
             return error_result(error);
         }
-        self.with_after_screenshot(&target, format!("sent key `{combo}` to pid {}", target.pid))
+        self.with_after_observe(
+            &target,
+            format!("sent key `{combo}` to pid {}", target.pid),
+            resolve_observe(input, self.post_action_observe),
+        )
     }
 
     /// 校验 `element_ref` 属于最近一次 `list_elements`，并取出那次的观察记录。
@@ -1041,7 +1108,11 @@ impl AppComputerTool {
             return error_result(error);
         }
         match action_result {
-            Ok(content) => self.with_after_screenshot(&target, content),
+            Ok(content) => self.with_after_observe(
+                &target,
+                content,
+                resolve_observe(input, self.post_action_observe),
+            ),
             Err(error) => {
                 let message = error.to_string();
                 let structural = message.contains("requires_foreground_takeover");
@@ -1058,13 +1129,14 @@ impl AppComputerTool {
                     Err(error) => return error_result(error),
                 };
                 match degrade(&target, global_x, global_y) {
-                    Ok(content) => self.with_after_screenshot(
+                    Ok(content) => self.with_after_observe(
                         &target,
                         format!(
                             "{content}\n\nThe element itself has no usable Accessibility action \
                              ({message}); the action was performed at its centre ({x}, {y}) in the \
                              screenshot coordinate space instead."
                         ),
+                        resolve_observe(input, self.post_action_observe),
                     ),
                     Err(fallback_error) => error_result(anyhow!(
                         "{fallback_error}\n\nThe element-level action also failed: {message}"
@@ -1100,24 +1172,36 @@ impl AppComputerTool {
             return error_result(error);
         }
         match action_result {
-            Ok(content) => self.with_after_screenshot(&target, content),
+            Ok(content) => self.with_after_observe(
+                &target,
+                content,
+                resolve_observe(input, self.post_action_observe),
+            ),
             Err(error) => error_result(error),
         }
     }
 
-    /// 变更动作成功后的统一收尾：按需附一张「动作之后」的窗口截图。
+    /// 变更动作成功后的统一收尾：按观测模式附 AX 列表和/或截图。
     ///
-    /// 三条不变式：
+    /// 不变式：
     ///
-    /// 1. **只在成功路径调用**。失败回执里塞一张截图会把错误信息挤到次要
-    ///    位置，而错误恰恰是模型最需要读的东西。
-    /// 2. **附图失败绝不改变工具结果**。截图可能因为窗口关闭、屏幕锁定、
-    ///    权限被撤而失败——那时回执仍然必须是「动作成功」这个事实，只是
-    ///    没有附图（与 `tools::spill` 落盘失败的处理同一条原则）。
-    /// 3. **连续动作上限是兜底而非补充**。`auto_screenshot` 关掉时也要在
-    ///    `MAX_ACTIONS_WITHOUT_SCREENSHOT` 处强制附一张，否则关掉开关就等于
-    ///    关掉了整条验证链。
-    fn with_after_screenshot(&self, target: &WindowTarget, content: String) -> ToolResult {
+    /// 1. **只在成功路径调用**（`run_sequence` 失败停机时另附一次末观察）。
+    /// 2. **观测失败绝不改变动作成功语义**。
+    /// 3. **连续盲点上限是兜底**：`none` 到阈值仍强制一次 elements（或有图时
+    ///    screenshot），否则关掉观测就等于关掉验证链。
+    /// 4. **`run_sequence` 步间**通过 [`Self::suppress_after_observe`] 跳过本函数
+    ///    的观测分支，只累加计数。
+    fn with_after_observe(
+        &self,
+        target: &WindowTarget,
+        content: String,
+        mode: PostActionObserve,
+    ) -> ToolResult {
+        // `run_sequence` 步间只回文本、不记盲点计数；整批末尾一次观测才计数。
+        if self.suppress_after_observe.load(Ordering::Relaxed) {
+            return ToolResult::ok(content);
+        }
+
         let count = {
             let mut counts = self
                 .mutations_since_screenshot
@@ -1128,64 +1212,421 @@ impl AppComputerTool {
             *slot
         };
         let forced = count >= MAX_ACTIONS_WITHOUT_SCREENSHOT;
-        // 没有图片通道时，附图只是一段模型看不见的 base64。但「连续盲点」这条
-        // 保护必须保留语义：到阈值就让模型**主动去读一次界面状态**（AX 文本
-        // 或 OCR），而不是继续凭动作回执往下点。
-        if !self.image_channel {
-            if !forced {
-                return ToolResult::ok(content);
+
+        let effective = if forced {
+            match mode {
+                PostActionObserve::None => {
+                    if self.image_channel {
+                        PostActionObserve::Screenshot
+                    } else {
+                        PostActionObserve::Elements
+                    }
+                }
+                other => other,
             }
-            self.mutations_since_screenshot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(target.window_id, 0);
-            return ToolResult::ok(format!(
-                "{content}\n\nThis is mutation #{MAX_ACTIONS_WITHOUT_SCREENSHOT} since the last \
-                 observation. This profile cannot receive screenshots, so verify the window \
-                 state with `list_elements` (with `include_text:true`) or `read_text` before \
-                 continuing."
-            ));
-        }
-        // 强制档用观察用的 `max_dim`：既然是被迫补看一次，就给足分辨率。
-        let max_dim = match (self.auto_screenshot, forced) {
-            (_, true) => Some(self.max_dim),
-            (Some(configured), false) => Some(configured),
-            (None, false) => None,
+        } else {
+            mode
         };
-        let Some(max_dim) = max_dim else {
+
+        if matches!(effective, PostActionObserve::None) {
             return ToolResult::ok(content);
+        }
+
+        // 无图片通道时 screenshot/both 降级为 elements。
+        let effective = if !self.image_channel {
+            match effective {
+                PostActionObserve::Screenshot | PostActionObserve::Both => {
+                    PostActionObserve::Elements
+                }
+                other => other,
+            }
+        } else {
+            effective
         };
 
         let mut display = content;
-        match wyj_computer::target::capture_window_by_id(target.window_id, max_dim) {
-            Ok((_, capture)) => {
-                self.mutations_since_screenshot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(target.window_id, 0);
-                if forced {
-                    display.push_str(&format!(
-                        "\n\nThis is mutation #{MAX_ACTIONS_WITHOUT_SCREENSHOT} since the last \
-                         screenshot; the attached capture is what the window looks like now. \
-                         Verify the task state before continuing."
-                    ));
+        if forced {
+            display.push_str(&format!(
+                "\n\nThis is mutation #{MAX_ACTIONS_WITHOUT_SCREENSHOT} since the last \
+                 observation; the follow-up observation is what the window looks like now. \
+                 Verify the task state before continuing."
+            ));
+        }
+
+        match effective {
+            PostActionObserve::None => ToolResult::ok(display),
+            PostActionObserve::Elements => self.attach_elements_observe(target, display, false),
+            PostActionObserve::Screenshot => {
+                let max_dim = if forced {
+                    self.max_dim
+                } else {
+                    self.auto_screenshot_max_dim
+                };
+                self.attach_screenshot_observe(target, display, max_dim)
+            }
+            PostActionObserve::Both => {
+                let max_dim = if forced {
+                    self.max_dim
+                } else {
+                    self.auto_screenshot_max_dim
+                };
+                let with_elements = self.attach_elements_observe(target, display, true);
+                // elements 已重置计数；再尝试附图（失败不改成功语义）。
+                match wyj_computer::target::capture_window_by_id(target.window_id, max_dim) {
+                    Ok((_, capture)) => {
+                        if self.image_channel {
+                            let mut parts = with_elements.parts.unwrap_or_default();
+                            parts.push(ToolResultPart::Image {
+                                media_type: "image/png".to_string(),
+                                data: capture.png_base64(),
+                            });
+                            ToolResult::with_parts(with_elements.content, parts)
+                        } else {
+                            with_elements
+                        }
+                    }
+                    Err(error) => {
+                        let mut text = with_elements.content;
+                        text.push_str(&format!(
+                            "\n\n[the action succeeded but the follow-up screenshot failed: {error}]"
+                        ));
+                        if let Some(parts) = with_elements.parts {
+                            ToolResult::with_parts(text, parts)
+                        } else {
+                            ToolResult::ok(text)
+                        }
+                    }
                 }
-                ToolResult::with_parts(
-                    display,
-                    vec![ToolResultPart::Image {
-                        media_type: "image/png".to_string(),
-                        data: capture.png_base64(),
-                    }],
-                )
+            }
+        }
+    }
+
+    fn reset_mutation_count(&self, window_id: u32) {
+        self.mutations_since_screenshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(window_id, 0);
+    }
+
+    /// 把当前窗口的 AX 快照写入缓存并渲染进回执。
+    fn attach_elements_observe(
+        &self,
+        target: &WindowTarget,
+        mut display: String,
+        skip_capture_header: bool,
+    ) -> ToolResult {
+        let query = self
+            .element_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&target.window_id)
+            .map(|obs| obs.query.clone())
+            .unwrap_or_default();
+        match wyj_computer::element::snapshot_elements_with(
+            target,
+            &TraversalBudget::default(),
+            &query,
+        ) {
+            Ok(snapshot) => {
+                self.store_element_observation(target.window_id, &snapshot, &query);
+                self.reset_mutation_count(target.window_id);
+                let header = if skip_capture_header {
+                    format!(
+                        "\n\n[post-action elements] tree_id={} fingerprint={} count={} \
+                         root_available={} truncated={}\n",
+                        snapshot.tree_id,
+                        snapshot.content_fingerprint,
+                        snapshot.elements.len(),
+                        snapshot.root_available,
+                        snapshot.truncated
+                    )
+                } else {
+                    format!(
+                        "\n\n[post-action observe=elements] tree_id={} fingerprint={} \
+                         window={} elements={} root_available={} truncated={}\n",
+                        snapshot.tree_id,
+                        snapshot.content_fingerprint,
+                        snapshot.window_id,
+                        snapshot.elements.len(),
+                        snapshot.root_available,
+                        snapshot.truncated
+                    )
+                };
+                display.push_str(&header);
+                display.push_str("ref  role                @centre      size      text / state\n");
+                for element in &snapshot.elements {
+                    display.push_str(&format_element_line(element));
+                    display.push('\n');
+                }
+                ToolResult::ok(display)
             }
             Err(error) => {
-                // 截图失败不改变结果语义，只在文本里说明一句。
+                display.push_str(&format!(
+                    "\n\n[the action succeeded but the follow-up list_elements failed: {error}]"
+                ));
+                ToolResult::ok(display)
+            }
+        }
+    }
+
+    fn attach_screenshot_observe(
+        &self,
+        target: &WindowTarget,
+        mut display: String,
+        max_dim: u32,
+    ) -> ToolResult {
+        match wyj_computer::target::capture_window_by_id(target.window_id, max_dim) {
+            Ok((current, capture)) => {
+                self.observations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(target.window_id, current);
+                self.reset_mutation_count(target.window_id);
+                if self.image_channel {
+                    ToolResult::with_parts(
+                        display,
+                        vec![ToolResultPart::Image {
+                            media_type: "image/png".to_string(),
+                            data: capture.png_base64(),
+                        }],
+                    )
+                } else {
+                    display.push_str(
+                        "\n\n[no image attached: this profile cannot receive images; \
+                         re-run `list_elements` to confirm state.]",
+                    );
+                    ToolResult::ok(display)
+                }
+            }
+            Err(error) => {
                 display.push_str(&format!(
                     "\n\n[the action succeeded but the follow-up screenshot failed: {error}]"
                 ));
                 ToolResult::ok(display)
             }
         }
+    }
+
+    fn store_element_observation(
+        &self,
+        window_id: u32,
+        snapshot: &wyj_computer::element::ElementSnapshot,
+        query: &wyj_computer::element::ElementQuery,
+    ) {
+        self.element_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                window_id,
+                ElementObservation {
+                    tree_id: snapshot.tree_id,
+                    content_fingerprint: snapshot.content_fingerprint,
+                    centers: snapshot
+                        .elements
+                        .iter()
+                        .map(|element| {
+                            element.frame_in_screenshot.map(|frame| {
+                                let (x, y) = frame.center();
+                                (x.round() as i32, y.round() as i32)
+                            })
+                        })
+                        .collect(),
+                    query: query.clone(),
+                },
+            );
+    }
+
+    /// 批末指纹快检：相对批前未变则跳过重图/重列。
+    fn fingerprint_unchanged(&self, target: &WindowTarget, baseline: Option<u64>) -> bool {
+        let Some(expected) = baseline else {
+            return false;
+        };
+        let query = self
+            .element_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&target.window_id)
+            .map(|obs| obs.query.clone())
+            .unwrap_or_default();
+        match wyj_computer::element::snapshot_elements_with(
+            target,
+            &TraversalBudget::default(),
+            &query,
+        ) {
+            Ok(snapshot) => {
+                // 快检也刷新缓存，避免下一步仍拿批前 tree_id。
+                self.store_element_observation(target.window_id, &snapshot, &query);
+                snapshot.content_fingerprint == expected
+            }
+            Err(_) => false,
+        }
+    }
+
+    async fn run_sequence(&self, input: &Value) -> ToolResult {
+        let window_id = match required_u32(input, "window_id") {
+            Ok(value) => value,
+            Err(error) => return error_result(error),
+        };
+        let steps = match input.get("steps").and_then(Value::as_array) {
+            Some(steps) if !steps.is_empty() => steps,
+            Some(_) => return ToolResult::err("`steps` must contain at least one action object"),
+            None => return ToolResult::err("missing required field `steps`"),
+        };
+        if steps.len() > self.run_sequence_max_steps {
+            return ToolResult::err(format!(
+                "`steps` has {} entries; max is {} (configure `[computer_use].run_sequence_max_steps`)",
+                steps.len(),
+                self.run_sequence_max_steps
+            ));
+        }
+
+        // 先校验 steps 形态与允许的 action，避免无效批还去碰真实窗口。
+        for (index, step) in steps.iter().enumerate() {
+            let Value::Object(map) = step else {
+                return ToolResult::err(format!(
+                    "step {index}: each entry in `steps` must be a JSON object with an `action`"
+                ));
+            };
+            let action = map.get("action").and_then(Value::as_str).unwrap_or("");
+            if !SEQUENCE_MUTATION_ACTIONS.contains(&action) {
+                return ToolResult::err(format!(
+                    "step {index}: unsupported sequence action `{action}`; allowed: {}",
+                    SEQUENCE_MUTATION_ACTIONS.join(", ")
+                ));
+            }
+        }
+
+        let target = match self.resolve_observation(input) {
+            Ok(target) => target,
+            Err(error) => return error_result(error),
+        };
+        let baseline_fp = self
+            .element_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&window_id)
+            .map(|obs| obs.content_fingerprint);
+
+        let settle = input
+            .get("settle_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.settle_ms)
+            .min(MAX_WAIT_MS);
+        let observe_mode = resolve_observe(input, self.post_action_observe);
+
+        let mut reports: Vec<String> = Vec::with_capacity(steps.len());
+        let mut stopped_early: Option<String> = None;
+
+        let _guard = SuppressObserveGuard::new(&self.suppress_after_observe);
+        for (index, step) in steps.iter().enumerate() {
+            let Value::Object(map) = step else {
+                unreachable!("validated above");
+            };
+            let mut step_input = Value::Object(map.clone());
+            if let Some(obj) = step_input.as_object_mut() {
+                obj.insert("window_id".to_string(), Value::from(window_id));
+                if !obj.contains_key("generation") {
+                    if let Some(gen) = input.get("generation").cloned() {
+                        obj.insert("generation".to_string(), gen);
+                    }
+                }
+            }
+            let action = step_input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let result = self.dispatch_mutation(&step_input);
+            if result.is_error {
+                stopped_early = Some(format!(
+                    "step {index} (`{action}`) failed: {}",
+                    result.content
+                ));
+                break;
+            }
+            reports.push(format!("[{index}] {action}: {}", result.content));
+        }
+        drop(_guard);
+
+        let mut summary = format!(
+            "run_sequence window_id={window_id} completed={}/{} observe={observe_mode:?}\n{}",
+            reports.len(),
+            steps.len(),
+            reports.join("\n")
+        );
+        if let Some(reason) = &stopped_early {
+            summary.push_str(&format!("\n\nstopped: {reason}"));
+        }
+
+        if settle > 0 {
+            tokio::time::sleep(Duration::from_millis(settle)).await;
+        }
+
+        // 批前有指纹且批后未变：跳过重观察，省 token。
+        if stopped_early.is_none()
+            && !matches!(observe_mode, PostActionObserve::None)
+            && self.fingerprint_unchanged(&target, baseline_fp)
+        {
+            self.reset_mutation_count(window_id);
+            summary.push_str(
+                "\n\n[post-action observe skipped: content_fingerprint unchanged since \
+                 sequence start]",
+            );
+            return ToolResult::ok(summary);
+        }
+
+        let observed = self.with_after_observe(&target, summary, observe_mode);
+        if stopped_early.is_some() {
+            ToolResult {
+                content: observed.content,
+                is_error: true,
+                parts: observed.parts,
+            }
+        } else {
+            observed
+        }
+    }
+
+    /// 同步分发变更动作（供 `run_sequence` 复用 `run` 里的同一套实现）。
+    fn dispatch_mutation(&self, input: &Value) -> ToolResult {
+        let action = input.get("action").and_then(Value::as_str).unwrap_or("");
+        match action {
+            "press_menu" => self.press_menu(input),
+            "click" => self.click(input),
+            "drag" => self.drag(input),
+            "show_menu" => self.show_menu(input),
+            "set_text" => self.set_text(input),
+            "key" => self.key(input),
+            "scroll" => self.scroll(input),
+            other => ToolResult::err(format!("unsupported mutation `{other}`")),
+        }
+    }
+}
+
+/// `run_sequence` 步间关闭末观察；Drop 时必定恢复，避免泄漏抑制标志。
+struct SuppressObserveGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> SuppressObserveGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self { flag }
+    }
+}
+
+impl Drop for SuppressObserveGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Relaxed);
+    }
+}
+
+fn resolve_observe(input: &Value, default: PostActionObserve) -> PostActionObserve {
+    match input.get("observe").and_then(Value::as_str) {
+        Some("elements") => PostActionObserve::Elements,
+        Some("screenshot") => PostActionObserve::Screenshot,
+        Some("both") => PostActionObserve::Both,
+        Some("none") => PostActionObserve::None,
+        _ => default,
     }
 }
 
@@ -1366,7 +1807,7 @@ fn scroll_with_fallback(target: &WindowTarget, direction: &str, amount: u32) -> 
     ))
 }
 
-const DESCRIPTION: &str = "Controls a specific macOS application window without moving the user's pointer or taking away their keyboard focus. Most apps expose an accessibility tree, and there `element_ref` is the most reliable way to act: `list_windows` or `screenshot` to capture a window, `list_elements` to read its tree and get stable `element_ref` ids (one compact aligned line per element by default; pass `format: json` only when you need every field verbatim), then pass `window_id`, `generation`, the `tree_id` from that `list_elements` call, and `element_ref` (e.g. `e12`). `generation` and `tree_id` are decimal strings: copy them exactly and never send them as JSON numbers, because they are larger than 2^53 and a JSON number gets rounded. Do not send `target_width` or `target_height`; coordinate actions use this tool's own screenshot space (the same max dimension as `window_capture`), not the window's point size. Use a `coordinate` from the attached screenshot instead when `list_elements` reports `root_available:false` (common for self-drawn apps such as WeChat), the element you need is missing, or `truncated:true` hid it. When you need to *read* text rather than click it, prefer `list_elements` with `include_text:true` — the text comes from the accessibility tree, so it is exact. Only when the app exposes no text at all (self-drawn canvases, images, video captions) use `read_text`, which runs on-device OCR over the window pixels and returns every line with a per-line confidence and pixel coordinates; treat those results as a machine reading, not as ground truth, and re-check numbers before acting on them. Coordinate actions fall back automatically when accessibility is unavailable: `click` uses AXPress first and switches to a cursor warp (jumps to the point, clicks, returns the cursor to where it was) if the app exposes no accessibility element there; `set_text` writes through Accessibility when the field is settable and otherwise falls back to a clipboard paste (which handles any script, including Chinese and emoji, at the cost of briefly borrowing the user's clipboard — the previous content is restored afterwards); ASCII-only text may also fall back to per-character target-PID keystrokes. `scroll` degrades the same way. `drag` moves from one screenshot point to another in interpolated steps (needed because apps detect a drag from the intermediate movement, not from press-and-release alone) and is the only way to move files, drag sliders, or reorder lists; like `click`, it refuses to run when the target window is covered. A stale `tree_id` or an out-of-range `element_ref` returns `target_changed` — call `list_elements` again rather than retrying the old reference. To run an application command (File then New Tab, View then Show Path Bar, Window then Minimize), prefer the menu bar: `list_menus` returns every menu item with a `menu_ref` (e.g. `m12`) and a readable `path`, and `press_menu` activates it in the background without touching the pointer; it covers the app's menu bar only, not right-click context menus — for those use `show_menu`, which opens the context menu of an element (via AXShowMenu, no pointer movement) or of a coordinate (as a right click); that menu is a separate window, so list windows again to find it. `key` and unsupported semantic scrolling are posted only to the target PID. Every mutation that succeeds returns a fresh screenshot of the window as it looks afterwards, so read it instead of assuming the action had the effect you intended; when a mutation starts an animation or a load, call `wait` (up to 3000ms) first and then `screenshot`. If the action was supposed to open a dialog or a new window, run `window_capture` action `list` afterwards: a sheet or dialog is usually its own window and will not appear in the previous window's capture. On `target_changed`, capture again — if the window no longer exists, list windows again instead of retrying the old id. On `requires_foreground_takeover`, `preempted_by_user`, `user_active`, or permission errors, stop and report instead of retrying. A few operations cannot be expressed through the accessibility tree at all — naming a brand-new Finder folder, creating a note whose body is rich text, opening a URL without driving the address bar. For those, `run_recipe` runs one of a small fixed set of automation scripts shipped with the binary: you pick the recipe name and pass its positional `args`, and the arguments travel as data rather than being spliced into the script, so quoting in them is harmless. The first time a recipe drives a given app macOS shows an Automation permission dialog that a person must accept, so recipes only run on interactive surfaces; if that permission is refused you get `appleevents_permission_required` and must not retry.";
+const DESCRIPTION: &str = "Controls a specific macOS application window without moving the user's pointer or taking away their keyboard focus. Most apps expose an accessibility tree, and there `element_ref` is the most reliable way to act: `list_windows` or `screenshot` to capture a window, `list_elements` to read its tree and get stable `element_ref` ids (one compact aligned line per element by default; pass `format: json` only when you need every field verbatim), then pass `window_id`, `generation`, the `tree_id` from that `list_elements` call, and `element_ref` (e.g. `e12`). `generation` and `tree_id` are decimal strings: copy them exactly and never send them as JSON numbers, because they are larger than 2^53 and a JSON number gets rounded. Do not send `target_width` or `target_height`; coordinate actions use this tool's own screenshot space (the same max dimension as `window_capture`), not the window's point size. Use a `coordinate` from the attached screenshot instead when `list_elements` reports `root_available:false` (common for self-drawn apps such as WeChat), the element you need is missing, or `truncated:true` hid it. When you need to *read* text rather than click it, prefer `list_elements` with `include_text:true` — the text comes from the accessibility tree, so it is exact. Only when the app exposes no text at all (self-drawn canvases, images, video captions) use `read_text`, which runs on-device OCR over the window pixels and returns every line with a per-line confidence and pixel coordinates; treat those results as a machine reading, not as ground truth, and re-check numbers before acting on them. Coordinate actions fall back automatically when accessibility is unavailable: `click` uses AXPress first and switches to a cursor warp (jumps to the point, clicks, returns the cursor to where it was) if the app exposes no accessibility element there; `set_text` writes through Accessibility when the field is settable and otherwise falls back to a clipboard paste (which handles any script, including Chinese and emoji, at the cost of briefly borrowing the user's clipboard — the previous content is restored afterwards); ASCII-only text may also fall back to per-character target-PID keystrokes. `scroll` degrades the same way. `drag` moves from one screenshot point to another in interpolated steps (needed because apps detect a drag from the intermediate movement, not from press-and-release alone) and is the only way to move files, drag sliders, or reorder lists; like `click`, it refuses to run when the target window is covered. A stale `tree_id` or an out-of-range `element_ref` returns `target_changed` — call `list_elements` again rather than retrying the old reference. To run an application command (File then New Tab, View then Show Path Bar, Window then Minimize), prefer the menu bar: `list_menus` returns every menu item with a `menu_ref` (e.g. `m12`) and a readable `path`, and `press_menu` activates it in the background without touching the pointer; it covers the app's menu bar only, not right-click context menus — for those use `show_menu`, which opens the context menu of an element (via AXShowMenu, no pointer movement) or of a coordinate (as a right click); that menu is a separate window, so list windows again to find it. `key` and unsupported semantic scrolling are posted only to the target PID. Prefer `run_sequence` for any short predictable chain (click a field then `set_text`, open a menu then choose an item): pass `steps` as an array of the same mutation objects (click/set_text/key/scroll/drag/show_menu/press_menu), bound to one `window_id`/`generation`; steps share the pre-sequence observation (stale `element_ref`/`tree_id` still fail that step and stop the batch — there is no silent re-anchoring); the tool observes once at the end. Optional `observe` on any mutation or on `run_sequence` selects the post-action check: `elements` (default, compact accessibility list), `screenshot`, `both`, or `none`; optional `settle_ms` (capped at 3000) waits before that end observation. Do not burn a full model turn per micro-step when the chain is already known. If a mutation starts an animation or a load and you are not inside `run_sequence`, call `wait` (up to 3000ms) then re-observe. If the action was supposed to open a dialog or a new window, run `window_capture` action `list` afterwards: a sheet or dialog is usually its own window and will not appear in the previous window's capture. On `target_changed`, capture again — if the window no longer exists, list windows again instead of retrying the old id. On `requires_foreground_takeover`, `preempted_by_user`, `user_active`, or permission errors, stop and report instead of retrying. A few operations cannot be expressed through the accessibility tree at all — naming a brand-new Finder folder, creating a note whose body is rich text, opening a URL without driving the address bar. For those, `run_recipe` runs one of a small fixed set of automation scripts shipped with the binary: you pick the recipe name and pass its positional `args`, and the arguments travel as data rather than being spliced into the script, so quoting in them is harmless. The first time a recipe drives a given app macOS shows an Automation permission dialog that a person must accept, so recipes only run on interactive surfaces; if that permission is refused you get `appleevents_permission_required` and must not retry.";
 
 /// 附在没有图片回传通道的 profile 上的补充说明。
 ///
@@ -1418,6 +1859,7 @@ impl Tool for AppComputerTool {
                 "press_menu",
                 "key",
                 "scroll",
+                "run_sequence",
                 "run_recipe",
             ]
         } else {
@@ -1435,6 +1877,7 @@ impl Tool for AppComputerTool {
                 "press_menu",
                 "key",
                 "scroll",
+                "run_sequence",
                 "run_recipe",
             ]
         };
@@ -1553,6 +1996,32 @@ impl Tool for AppComputerTool {
                         "minimum": 1,
                         "maximum": 3000,
                         "description": wait_hint
+                    },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": self.run_sequence_max_steps,
+                        "items": {"type": "object"},
+                        "description": format!(
+                            "For `run_sequence`: ordered mutation objects (click/set_text/key/scroll/drag/show_menu/press_menu). \
+                             Each inherits this call's `window_id`/`generation` when omitted. Max {} steps. \
+                             Stops on the first error; observes once at the end.",
+                            self.run_sequence_max_steps
+                        )
+                    },
+                    "observe": {
+                        "type": "string",
+                        "enum": ["elements", "screenshot", "both", "none"],
+                        "description": "Post-action observation for a mutation or `run_sequence`. \
+                             Defaults to the tool's configured mode (usually `elements`). \
+                             Prefer `elements` to save image tokens; use `screenshot`/`both` when you need pixels."
+                    },
+                    "settle_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3000,
+                        "description": "For `run_sequence` (and optional on single mutations via config default): \
+                             milliseconds to wait before the end observation. Caps at 3000."
                     }
                 },
                 "required": ["action"]
@@ -1643,6 +2112,17 @@ impl Tool for AppComputerTool {
                 parts.push(format!("args=[{}]", rendered.join(", ")));
             }
         }
+        if let Some(steps) = input.get("steps").and_then(Value::as_array) {
+            let step_actions: Vec<&str> = steps
+                .iter()
+                .filter_map(|step| step.get("action").and_then(Value::as_str))
+                .collect();
+            if !step_actions.is_empty() {
+                parts.push(format!("steps=[{}]", step_actions.join(", ")));
+            } else {
+                parts.push(format!("steps={}", steps.len()));
+            }
+        }
         format!(
             "{} (background, does not move the pointer permanently)",
             parts.join(" ")
@@ -1704,6 +2184,7 @@ impl Tool for AppComputerTool {
             "set_text" => self.set_text(&input),
             "key" => self.key(&input),
             "scroll" => self.scroll(&input),
+            "run_sequence" => self.run_sequence(&input).await,
             other => ToolResult::err(format!("unsupported app_computer action `{other}`")),
         })
     }
@@ -2319,15 +2800,14 @@ mod tests {
         assert!(text_only.content.contains("no image attached"));
     }
 
-    /// `without_image_channel` 必须顺带关掉自动附图。否则每次变更动作都会
-    /// 白白截一张图、编码成 base64、再被上游丢弃——纯浪费，而且描述里的
-    /// 「动作会附截图」与实际回执不符。
+    /// `without_image_channel` 必须把 screenshot/both 观测压成 elements，
+    /// 否则每次变更都会白白截图编码再被上游丢弃。
     #[test]
     fn without_an_image_channel_disables_auto_screenshot() {
         let tool = AppComputerTool::new(1280, Duration::from_secs(2))
             .with_auto_screenshot(960)
             .without_image_channel();
-        assert!(tool.auto_screenshot.is_none());
+        assert_eq!(tool.post_action_observe, PostActionObserve::Elements);
         assert!(!tool.image_channel);
     }
 
@@ -2483,9 +2963,9 @@ mod tests {
             .expect("action enum");
         assert!(actions.iter().any(|a| a == "wait"));
         assert!(definition.input_schema["properties"].get("ms").is_some());
-        // 描述必须告诉模型「动作成功会附截图」与「先 wait 再截图」，
-        // 否则它仍然会凭旧截图推断结果。
-        assert!(definition.description.contains("fresh screenshot"));
+        // 描述必须告诉模型用 `observe` / `run_sequence` 收尾，以及动画后先 wait。
+        assert!(definition.description.contains("observe"));
+        assert!(definition.description.contains("run_sequence"));
         assert!(definition.description.contains("`wait`"));
         // 跨窗口重发现：对话框是独立窗口，不在旧窗口的截图里。
         assert!(definition.description.contains("window_capture"));
@@ -2774,15 +3254,164 @@ mod tests {
         );
     }
 
-    /// 自动截图开关是**加性**的：不调用 `with_auto_screenshot` 时行为与从前
-    /// 完全一致，避免 `[computer_use].auto_screenshot = false` 意外变成
-    /// 「每步都附图」。
+    /// 观测模式在 `new()` 时默认 `none`（opt-in）；装配侧再写入配置。
     #[test]
     fn auto_screenshot_is_opt_in() {
         let tool = AppComputerTool::new(1280, Duration::from_secs(2));
-        assert_eq!(tool.auto_screenshot, None);
+        assert_eq!(tool.post_action_observe, PostActionObserve::None);
         let tool = tool.with_auto_screenshot(960);
-        assert_eq!(tool.auto_screenshot, Some(960));
+        assert_eq!(tool.post_action_observe, PostActionObserve::Screenshot);
+        assert_eq!(tool.auto_screenshot_max_dim, 960);
+        let tool = tool.with_post_action_observe(PostActionObserve::Elements);
+        assert_eq!(tool.post_action_observe, PostActionObserve::Elements);
+    }
+
+    #[test]
+    fn definition_exposes_run_sequence_and_observe() {
+        let tool = AppComputerTool::new(1280, Duration::from_secs(2));
+        let definition = tool.definition();
+        let actions = definition.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        assert!(actions.iter().any(|a| a == "run_sequence"));
+        let observe = &definition.input_schema["properties"]["observe"]["enum"];
+        assert!(observe.as_array().unwrap().iter().any(|v| v == "elements"));
+        assert!(definition.input_schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("steps"));
+        assert!(definition.input_schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("settle_ms"));
+        assert!(
+            definition.description.contains("run_sequence"),
+            "描述必须提到 run_sequence"
+        );
+        assert!(tool.needs_permission(&serde_json::json!({
+            "action": "run_sequence",
+            "window_id": 1,
+            "steps": [{"action": "click", "coordinate": [1, 2]}],
+        })));
+    }
+
+    #[test]
+    fn resolve_observe_overrides_default() {
+        assert_eq!(
+            resolve_observe(&serde_json::json!({}), PostActionObserve::Elements),
+            PostActionObserve::Elements
+        );
+        assert_eq!(
+            resolve_observe(
+                &serde_json::json!({"observe": "screenshot"}),
+                PostActionObserve::Elements
+            ),
+            PostActionObserve::Screenshot
+        );
+        assert_eq!(
+            resolve_observe(
+                &serde_json::json!({"observe": "none"}),
+                PostActionObserve::Both
+            ),
+            PostActionObserve::None
+        );
+    }
+
+    #[tokio::test]
+    async fn run_sequence_rejects_empty_or_oversized_steps() {
+        struct Ctx;
+        #[async_trait]
+        impl ToolContext for Ctx {
+            fn cwd(&self) -> &std::path::Path {
+                std::path::Path::new(".")
+            }
+            fn is_allowed(&self, _name: &str, _input: &Value) -> bool {
+                true
+            }
+        }
+        let tool =
+            AppComputerTool::new(1280, Duration::from_secs(2)).with_run_sequence_max_steps(2);
+        let empty = tool
+            .run(
+                serde_json::json!({
+                    "action": "run_sequence",
+                    "window_id": 1,
+                    "generation": "1",
+                    "steps": []
+                }),
+                &Ctx,
+            )
+            .await
+            .expect("run");
+        assert!(empty.is_error);
+        assert!(empty.content.contains("at least one"));
+
+        let too_many = tool
+            .run(
+                serde_json::json!({
+                    "action": "run_sequence",
+                    "window_id": 1,
+                    "generation": "1",
+                    "steps": [
+                        {"action": "key", "key": "a"},
+                        {"action": "key", "key": "b"},
+                        {"action": "key", "key": "c"}
+                    ]
+                }),
+                &Ctx,
+            )
+            .await
+            .expect("run");
+        assert!(too_many.is_error);
+        assert!(too_many.content.contains("max is 2"));
+    }
+
+    #[tokio::test]
+    async fn run_sequence_rejects_nested_or_readonly_steps() {
+        struct Ctx;
+        #[async_trait]
+        impl ToolContext for Ctx {
+            fn cwd(&self) -> &std::path::Path {
+                std::path::Path::new(".")
+            }
+            fn is_allowed(&self, _name: &str, _input: &Value) -> bool {
+                true
+            }
+        }
+        let tool = AppComputerTool::new(1280, Duration::from_secs(2));
+        let result = tool
+            .run(
+                serde_json::json!({
+                    "action": "run_sequence",
+                    "window_id": 42,
+                    "generation": "7",
+                    "steps": [{"action": "list_elements"}]
+                }),
+                &Ctx,
+            )
+            .await
+            .expect("run");
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("unsupported sequence action"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[test]
+    fn action_summary_includes_sequence_steps() {
+        let tool = AppComputerTool::new(1280, Duration::from_secs(2));
+        let summary = tool.action_summary(&serde_json::json!({
+            "action": "run_sequence",
+            "window_id": 3,
+            "steps": [
+                {"action": "click", "coordinate": [1, 2]},
+                {"action": "set_text", "text": "hi"}
+            ]
+        }));
+        assert!(summary.contains("run_sequence"));
+        assert!(summary.contains("steps=[click, set_text]"));
     }
 
     /// 元素观察必须留下每个 ref 的截图坐标，否则「AX 动作结构性失败」时

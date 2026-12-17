@@ -655,13 +655,25 @@ foreground_fallback = "disabled"   # 旧 computer 工具的前台接管策略：
 quiet_period_ms = 2000             # 获得输入租约前必须连续无外部输入的时长
 max_defer_secs = 30                # 等待用户空闲的最长时间，到期失败关闭
 restore_context = true             # 前台兼容动作结束后恢复原观察上下文
-auto_screenshot = true             # 变更动作成功后自动附带一张目标窗口截图
-auto_screenshot_max_dim = 960      # 附图的长边像素上限（低于观察用的 1280）
+post_action_observe = "elements"   # 变更后默认观测：elements / screenshot / both / none
+auto_screenshot = true             # 遗留开关：false 时把 screenshot/both 压成 none
+auto_screenshot_max_dim = 960      # screenshot/both 附图的长边上限（低于观察用的 1280）
+settle_ms = 200                    # run_sequence 末观察前短等（可被入参覆盖，上限 3000）
+run_sequence_max_steps = 12        # app_computer run_sequence 单次最多步数
 ```
 
-**`auto_screenshot` 是「动作 → 观察」闭环的核心**。`app_computer` 的变更动作（`click` / `set_text` / `key` / `scroll` / `press_menu`）成功后会附一张**动作之后**的窗口截图，模型不必自己再调一次 `screenshot` 才知道界面变了没有。关掉它并不会关掉整条验证链：连续 20 次变更动作没有截图时（`MAX_ACTIONS_WITHOUT_SCREENSHOT`）仍会强制附一张。三条不变式——只在成功路径附图（失败时错误信息更重要）、附图失败绝不改变工具结果语义、附图分辨率刻意低于观察用的 `max_dim`（它只是「确认界面变了没有」，要看清小字时模型会显式 `screenshot` 或 `zoom`）。
+**`post_action_observe` 是「动作 → 观察」闭环的核心**。`app_computer` 的变更动作（以及 `run_sequence` 批末）按该模式回传状态，模型不必再单独 `screenshot` / `list_elements` 才知道界面对不对：
 
-**`auto_screenshot = true` 的 token 代价**：每张 960 长边的 PNG 约 1000~1600 input token。长 GUI 任务里累积可观，需要控制成本时关掉，改由提示词驱动的按需截图。
+- `elements`（默认）：紧凑 AX 列表，省图像 token
+- `screenshot`：附一张动作后窗口图（旧「每步附图」）
+- `both`：图 + 元素
+- `none`：只回动作文本
+
+单次调用可用 `observe` 覆盖。`run_sequence` 把可预测短链合成一次 tool call，步间不观测、末尾观测一次；步内仍逐步做 lease / PID / stale ref 校验，失败即停。
+
+**`auto_screenshot` 是遗留兼容开关**：`false` 时若 `post_action_observe` 为 `screenshot`/`both`，会压成 `none`。新配置请直接设 `post_action_observe`。关掉观测并不会拆掉验证链：连续 20 次变更没有真观察时仍会强制观察一次。不变式——只在成功路径附加观测（`run_sequence` 失败停机时仍可附末观察）、观测失败绝不改变动作成功语义、截图分辨率刻意低于观察用的 `max_dim`。
+
+**`elements` 相对 `screenshot` 的 token 代价**：每张 960 长边 PNG 约 1000~1600 input token；长 GUI 任务默认走 `elements`，需要看像素时再 `observe: screenshot` / `both`。
 
 **`foreground_fallback` 的三档语义**：`disabled`（默认）下旧 `computer` 的变更动作直接返回 `requires_foreground_takeover`；`ask` 每次变更弹一次确认（要求真实 TUI 交互通道，headless / 子 Agent 一律拒绝）；`idle_only` 只按安静期执行。三者都仍受 `InputArbiter` 与前台 PID 校验约束，且都不会让 `app_computer` 的失败静默回退到全局输入。
 

@@ -474,6 +474,24 @@ pub enum ForegroundFallback {
     IdleOnly,
 }
 
+/// 变更动作成功后的默认观测方式（可用单次 `observe` 字段覆盖）。
+///
+/// `elements` 是 harness 加速的默认：用紧凑 AX 文本确认界面，避免每步
+/// 塞一张 960 PNG（约 1k–1.6k token）。需要像素时显式 `screenshot` / `both`。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostActionObserve {
+    /// 紧凑 `list_elements` 文本（默认）。
+    #[default]
+    Elements,
+    /// 附一张目标窗口截图（旧 `auto_screenshot = true` 行为）。
+    Screenshot,
+    /// 截图 + 元素列表。
+    Both,
+    /// 只回动作文本；仍受连续盲点上限兜底。
+    None,
+}
+
 /// `[computer_use]` 节 — computer-use 人机互不干扰策略。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -486,19 +504,36 @@ pub struct ComputerUseCfg {
     pub max_defer_secs: u64,
     /// 前台兼容动作结束后是否尝试恢复原观察上下文。
     pub restore_context: bool,
-    /// 变更类动作成功后是否自动附带一张目标窗口截图。
+    /// 变更类动作成功后的默认观测方式。单次调用可用 `observe` 覆盖。
+    pub post_action_observe: PostActionObserve,
+    /// 兼容旧配置：为 false 时把 `screenshot`/`both` 压成 `none`（省图）。
     ///
-    /// 这是「动作 → 观察」闭环的关键：`app_computer` 的动作只回一句文本，
-    /// 模型必须自己再调一次 `screenshot` 才知道界面对不对，而它经常不会——
-    /// 于是拿着过时的界面状态继续往下点。自动附图把这次往返省掉。
-    ///
-    /// 默认开启。代价是每次变更动作多约 1000~1600 input token（一张 960
-    /// 长边的 PNG），长任务里累积可观，可用本开关关掉。
+    /// 新配置请直接设 `post_action_observe`。为 true 时不改写
+    /// `post_action_observe`（默认已是 `elements`，不再每步附图）。
     pub auto_screenshot: bool,
     /// 自动附图的长边像素上限。刻意低于观察用的 `max_dim`（1280）：
     /// 附图只是「确认界面变了没有」，不需要看清小字，需要看清时模型会
     /// 显式调 `screenshot` 或 `zoom`。
     pub auto_screenshot_max_dim: u32,
+    /// 观测前短等（毫秒），减轻动画半帧误判。`run_sequence` 与单步均可被
+    /// 入参 `settle_ms` 覆盖。
+    pub settle_ms: u64,
+    /// `run_sequence` 单次最多步数。
+    pub run_sequence_max_steps: usize,
+}
+
+impl ComputerUseCfg {
+    /// 结合遗留 `auto_screenshot` 开关后的有效观测模式。
+    pub fn effective_post_action_observe(&self) -> PostActionObserve {
+        if !self.auto_screenshot {
+            match self.post_action_observe {
+                PostActionObserve::Screenshot | PostActionObserve::Both => PostActionObserve::None,
+                other => other,
+            }
+        } else {
+            self.post_action_observe
+        }
+    }
 }
 
 /// `[auto_mode]` 节 — Auto 权限模式的判定策略（对齐 Claude Code auto mode）。
@@ -1025,8 +1060,11 @@ impl Default for ComputerUseCfg {
             quiet_period_ms: 2_000,
             max_defer_secs: 30,
             restore_context: true,
+            post_action_observe: PostActionObserve::Elements,
             auto_screenshot: true,
             auto_screenshot_max_dim: 960,
+            settle_ms: 200,
+            run_sequence_max_steps: 12,
         }
     }
 }
@@ -2450,7 +2488,7 @@ context_window = 200000
 mod subagent_cfg_tests {
     use super::{
         ActivityDensity, ComputerUseCfg, Config, EvolutionCfg, ForegroundFallback, MouseMode,
-        Profile, Provider, RoutingRole, SubAgentCfg, UiCfg, WireProtocol,
+        PostActionObserve, Profile, Provider, RoutingRole, SubAgentCfg, UiCfg, WireProtocol,
     };
 
     #[test]
@@ -2493,6 +2531,13 @@ context_window = 32000
         assert_eq!(cfg.quiet_period_ms, 2_000);
         assert_eq!(cfg.max_defer_secs, 30);
         assert!(cfg.restore_context);
+        assert_eq!(cfg.post_action_observe, PostActionObserve::Elements);
+        assert_eq!(cfg.settle_ms, 200);
+        assert_eq!(cfg.run_sequence_max_steps, 12);
+        assert_eq!(
+            cfg.effective_post_action_observe(),
+            PostActionObserve::Elements
+        );
     }
 
     #[test]
@@ -2501,6 +2546,43 @@ context_window = 32000
         assert_eq!(cfg.foreground_fallback, ForegroundFallback::IdleOnly);
         assert_eq!(cfg.quiet_period_ms, 2_000);
         assert_eq!(cfg.max_defer_secs, 30);
+        assert_eq!(cfg.post_action_observe, PostActionObserve::Elements);
+    }
+
+    #[test]
+    fn auto_screenshot_false_clamps_image_observe_modes() {
+        let cfg: ComputerUseCfg = toml::from_str(
+            r#"
+            auto_screenshot = false
+            post_action_observe = "screenshot"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.effective_post_action_observe(), PostActionObserve::None);
+
+        let both: ComputerUseCfg = toml::from_str(
+            r#"
+            auto_screenshot = false
+            post_action_observe = "both"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            both.effective_post_action_observe(),
+            PostActionObserve::None
+        );
+
+        let elements: ComputerUseCfg = toml::from_str(
+            r#"
+            auto_screenshot = false
+            post_action_observe = "elements"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            elements.effective_post_action_observe(),
+            PostActionObserve::Elements
+        );
     }
 
     #[test]

@@ -3411,15 +3411,13 @@ fn register_app_computer_tool_if_enabled(registry: &mut ToolRegistry, cfg: &Conf
     let mut tool = wyj_tools::app_computer::AppComputerTool::new(
         wyj_tools::computer::DEFAULT_MAX_DIM,
         std::time::Duration::from_millis(cfg.computer_use.quiet_period_ms),
-    );
-    if image_channel {
-        if cfg.computer_use.auto_screenshot {
-            tool = tool.with_auto_screenshot(cfg.computer_use.auto_screenshot_max_dim);
-        }
-    } else {
-        // 撤掉图片通道的同时也撤掉自动附图：`without_image_channel` 内部已置
-        // `auto_screenshot = None`，这里显式走 else 分支只是让调用点读起来
-        // 与「有没有图片」这件事对齐，不依赖构造顺序。
+    )
+    .with_post_action_observe(cfg.computer_use.effective_post_action_observe())
+    .with_auto_screenshot_max_dim(cfg.computer_use.auto_screenshot_max_dim)
+    .with_settle_ms(cfg.computer_use.settle_ms)
+    .with_run_sequence_max_steps(cfg.computer_use.run_sequence_max_steps);
+    if !image_channel {
+        // 撤掉图片通道：`without_image_channel` 会把 screenshot/both 压成 elements。
         tool = tool.without_image_channel();
     }
     registry.register_arc(Arc::new(tool));
