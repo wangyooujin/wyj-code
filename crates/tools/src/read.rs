@@ -17,6 +17,22 @@ const MAX_LINE_BYTES: usize = 8_000;
 /// 图片原始字节上限（Anthropic API 单图 base64 后约 5MB 限制）
 const MAX_IMAGE_BYTES: usize = 3_750_000;
 
+/// 按文件头魔数识别图片 MIME 类型（仅放行主流视觉 API 通用支持的格式）。
+/// 避免文件扩展名与实际编码不一致（如 JPEG 改名 `.png`）导致服务端报 400。
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 pub struct ReadTool {
     tracker: crate::write::ReadTracker,
 }
@@ -96,6 +112,11 @@ impl Tool for ReadTool {
             ext.as_str(),
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
         ) {
+            if ext == "bmp" {
+                return Ok(ToolResult::err(
+                    "不支持的图片格式: bmp（主流视觉 API 仅支持 png/jpeg/gif/webp，请先转换格式）",
+                ));
+            }
             let bytes = tokio::fs::read(&path).await?;
             // API 图片上限 5MB（base64 后再膨胀 4/3），超限直接拒绝
             if bytes.len() > MAX_IMAGE_BYTES {
@@ -105,14 +126,13 @@ impl Tool for ReadTool {
                     MAX_IMAGE_BYTES
                 )));
             }
-            let b64 = base64_engine.encode(&bytes);
-            let mime = match ext.as_str() {
-                "jpg" | "jpeg" => "image/jpeg",
-                "gif" => "image/gif",
-                "webp" => "image/webp",
-                "bmp" => "image/bmp",
-                _ => "image/png",
+            let Some(mime) = detect_image_mime(&bytes) else {
+                return Ok(ToolResult::err(format!(
+                    "无法识别的图片内容（{}）：仅支持有效的 png/jpeg/gif/webp 文件",
+                    path.display()
+                )));
             };
+            let b64 = base64_engine.encode(&bytes);
             // 以真正的 image content block 发给模型（旧实现把 base64 当纯文本
             // 内联：模型看不到图，还平白消耗几十万字符的 token）
             let display = format!("[image: {} KB {mime}]", bytes.len() / 1024);
@@ -300,5 +320,76 @@ mod tests {
         // `resolve_write_target` 同源），macOS 上 `/var/...` 会变成 `/private/var/...`。
         let canonical = path.canonicalize().unwrap();
         assert!(tracker.has_read(&canonical.to_string_lossy()));
+    }
+
+    #[tokio::test]
+    async fn detects_image_mime_from_magic_bytes_over_wrong_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("actually_jpeg.png");
+        let fake_jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        tokio::fs::write(&path, fake_jpeg).await.unwrap();
+
+        let tool = ReadTool::new(crate::write::ReadTracker::default());
+        let result = tool
+            .run(
+                serde_json::json!({ "file_path": path }),
+                &TestContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("image/jpeg"), "{}", result.content);
+        let parts = result.parts.expect("should include image part");
+        assert!(matches!(
+            parts.as_slice(),
+            [ToolResultPart::Image { media_type, .. }] if media_type == "image/jpeg"
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_bmp_image_with_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.bmp");
+        tokio::fs::write(&path, b"BM\x00\x00\x00\x00")
+            .await
+            .unwrap();
+
+        let tool = ReadTool::new(crate::write::ReadTracker::default());
+        let result = tool
+            .run(
+                serde_json::json!({ "file_path": path }),
+                &TestContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(result.is_error);
+        assert!(result.content.contains("bmp"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn rejects_corrupt_image_bytes_with_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.png");
+        tokio::fs::write(&path, b"not really a png").await.unwrap();
+
+        let tool = ReadTool::new(crate::write::ReadTracker::default());
+        let result = tool
+            .run(
+                serde_json::json!({ "file_path": path }),
+                &TestContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(result.is_error);
+        assert!(result.content.contains("无法识别的图片内容"));
     }
 }
