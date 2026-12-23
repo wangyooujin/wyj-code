@@ -12,10 +12,14 @@ pub mod activity;
 pub mod applescript;
 #[cfg(target_os = "macos")]
 pub mod clipboard;
+pub mod control_gate;
 #[cfg(target_os = "macos")]
 pub mod cursor_click;
 #[cfg(target_os = "macos")]
 pub mod element;
+pub mod hud;
+#[cfg(target_os = "macos")]
+pub mod hud_macos;
 #[cfg(target_os = "macos")]
 pub mod menu;
 pub mod occlusion;
@@ -26,6 +30,12 @@ pub mod target;
 #[cfg(target_os = "macos")]
 pub mod targeted_event;
 pub mod telemetry;
+
+pub use control_gate::{
+    check_frame_drift, check_png_drift, classify_action, exceeds_deadband, is_destructive_label,
+    is_destructive_shell, ControlSession, DoubleEscapeTracker, Envelope, GateAction, GateDecision,
+    PendingReview, RepeatGuard, SessionState,
+};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod backend;

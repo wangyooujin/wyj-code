@@ -82,6 +82,10 @@ pub struct ComputerTool {
     /// 最近一次全屏 screenshot 对应的精确前台窗口。任何变更动作后清空；
     /// 下一步动作必须重新截图，避免在窗口/焦点变化后沿用旧坐标。
     foreground_observation: std::sync::Mutex<Option<wyj_computer::target::WindowTarget>>,
+    /// DeskDive 风格控制状态机：负责 Envelope 围栏、RepeatGuard 熔断与破坏性动作分级。
+    control_session: std::sync::Mutex<wyj_computer::ControlSession>,
+    /// 最近一次全屏截图原始 PNG，供高危动作确认后的像素漂移复检使用。
+    last_screenshot_png: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl ComputerTool {
@@ -116,6 +120,8 @@ impl ComputerTool {
             action_count: AtomicUsize::new(0),
             foreground_policy,
             foreground_observation: std::sync::Mutex::new(None),
+            control_session: std::sync::Mutex::new(wyj_computer::ControlSession::new("computer")),
+            last_screenshot_png: std::sync::Mutex::new(None),
         }
     }
 
@@ -226,6 +232,14 @@ impl ComputerTool {
             .foreground_observation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = stable.clone();
+        *self
+            .last_screenshot_png
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(capture.png.clone());
+        self.control_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_observation();
         let display = format!(
             "[foreground compatibility screenshot: {}x{} -> {}x{}, {} KB; observed_window={}]",
             capture.physical_width,
@@ -613,7 +627,16 @@ impl Tool for ComputerTool {
     }
 
     fn action_summary(&self, input: &Value) -> String {
-        summarize_action(input)
+        let base = summarize_action(input);
+        if let Some(gate_action) = gate_action_from_computer_input(input) {
+            if matches!(
+                wyj_computer::classify_action(&gate_action, 0),
+                wyj_computer::GateDecision::Review { .. }
+            ) {
+                return format!("[HIGH RISK / REVIEW] {base}");
+            }
+        }
+        base
     }
 
     async fn run(&self, input: Value, ctx: &dyn ToolContext) -> Result<ToolResult> {
@@ -654,6 +677,35 @@ impl Tool for ComputerTool {
                     "Aborted: cursor is in a screen corner (dead-man's corner failsafe). \
                      The user likely moved it there to stop automation.",
                 ));
+            }
+        }
+        // DeskDive 风格门控：重复动作熔断 + 高危动作确认后像素漂移复检。
+        if let Some(gate_action) = gate_action_from_computer_input(&input) {
+            let decision = self
+                .control_session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .evaluate_action(&gate_action);
+            if let wyj_computer::GateDecision::Block(reason) = decision {
+                return Ok(foreground_error(anyhow!(reason)));
+            }
+            if matches!(decision, wyj_computer::GateDecision::Review { .. }) {
+                let baseline = self
+                    .last_screenshot_png
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some(before_png) = baseline {
+                    if let Ok(fresh) = wyj_computer::capture_primary(self.max_dim) {
+                        if let Err(drift_err) = wyj_computer::check_png_drift(
+                            &before_png,
+                            &fresh.png,
+                            wyj_computer::control_gate::DEFAULT_MAX_CHANNEL_DRIFT,
+                        ) {
+                            return Ok(foreground_error(anyhow!(drift_err)));
+                        }
+                    }
+                }
             }
         }
         let count = self.action_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -732,6 +784,64 @@ impl Tool for ComputerTool {
     }
 }
 
+fn gate_action_from_computer_input(input: &Value) -> Option<wyj_computer::GateAction> {
+    let action = input.get("action").and_then(Value::as_str)?;
+    Some(match action {
+        "mouse_move" => {
+            let (x, y) = get_coord(input, "coordinate").ok()??;
+            wyj_computer::GateAction::MovePoint { x, y }
+        }
+        "left_click" | "right_click" | "middle_click" | "double_click" => {
+            let (x, y) = get_coord(input, "coordinate").ok()?.unwrap_or((-1, -1));
+            let (button, count) = match action {
+                "right_click" => ("right", 1),
+                "middle_click" => ("middle", 1),
+                "double_click" => ("left", 2),
+                _ => ("left", 1),
+            };
+            wyj_computer::GateAction::ClickPoint {
+                x,
+                y,
+                button: button.to_string(),
+                count,
+            }
+        }
+        "left_click_drag" => {
+            let from = get_coord(input, "start_coordinate")
+                .ok()?
+                .unwrap_or((-1, -1));
+            let to = get_coord(input, "coordinate").ok()??;
+            wyj_computer::GateAction::Drag { from, to }
+        }
+        "key" => {
+            let combo = input.get("text").and_then(Value::as_str)?;
+            wyj_computer::GateAction::KeyChord {
+                chord: wyj_computer::control_gate::parse_chord_tokens(combo),
+            }
+        }
+        "type" => {
+            let text = input.get("text").and_then(Value::as_str)?;
+            wyj_computer::GateAction::TypeText(text.to_string())
+        }
+        "scroll" => {
+            let (x, y) = get_coord(input, "coordinate").ok()?.unwrap_or((-1, -1));
+            let amount = input
+                .get("scroll_amount")
+                .and_then(Value::as_i64)
+                .unwrap_or(1) as i32;
+            let (dx, dy) = match input.get("scroll_direction").and_then(Value::as_str) {
+                Some("up") => (0, -amount),
+                Some("down") => (0, amount),
+                Some("left") => (-amount, 0),
+                Some("right") => (amount, 0),
+                _ => (0, 0),
+            };
+            wyj_computer::GateAction::Scroll { x, y, dx, dy }
+        }
+        _ => return None,
+    })
+}
+
 fn foreground_error(error: impl std::fmt::Display) -> ToolResult {
     let message = error.to_string();
     wyj_computer::telemetry::record_error_message(&message);
@@ -743,6 +853,9 @@ fn foreground_error(error: impl std::fmt::Display) -> ToolResult {
         "screen_locked",
         "input_monitor_unavailable",
         "foreground_context_restore_failed",
+        "repeated_action_blocked",
+        "frame_drift_cancelled",
+        "session_blocked",
     ]
     .into_iter()
     .find(|code| message.contains(code))
@@ -1063,5 +1176,33 @@ mod tests {
         let tool = ComputerTool::new(DEFAULT_MAX_DIM, true);
         let def = tool.definition();
         assert_eq!(def.description, crate::descriptions::COMPUTER);
+    }
+
+    #[test]
+    fn action_summary_flags_high_risk_shell_and_key_chords() {
+        let tool = ComputerTool::new(DEFAULT_MAX_DIM, false);
+        let shell_summary = tool.action_summary(&serde_json::json!({
+            "action": "type",
+            "text": "rm -rf /tmp/demo"
+        }));
+        assert!(
+            shell_summary.starts_with("[HIGH RISK / REVIEW]"),
+            "{shell_summary}"
+        );
+
+        let key_summary = tool.action_summary(&serde_json::json!({
+            "action": "key",
+            "text": "cmd+return"
+        }));
+        assert!(
+            key_summary.starts_with("[HIGH RISK / REVIEW]"),
+            "{key_summary}"
+        );
+
+        let safe_summary = tool.action_summary(&serde_json::json!({
+            "action": "left_click",
+            "coordinate": [100, 200]
+        }));
+        assert!(!safe_summary.contains("HIGH RISK"), "{safe_summary}");
     }
 }

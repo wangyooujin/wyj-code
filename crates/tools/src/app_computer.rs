@@ -71,6 +71,8 @@ pub struct AppComputerTool {
     /// 某 App/动作若曾在没有人类输入的情况下抢走前台，本会话立即熔断该
     /// 组合，避免同一种不兼容后台动作反复打扰用户。
     incompatible_actions: Mutex<HashSet<(String, String)>>,
+    /// DeskDive 风格控制状态机：用于连续重复动作熔断与破坏性动作分级。
+    control_session: Mutex<wyj_computer::ControlSession>,
     /// 变更动作成功后的默认观测方式，见 [`Self::with_post_action_observe`]。
     ///
     /// `AppComputerTool::new` 默认为 [`PostActionObserve::None`]（opt-in），
@@ -132,6 +134,7 @@ impl AppComputerTool {
             element_observations: Mutex::new(HashMap::new()),
             menu_tree_ids: Mutex::new(HashMap::new()),
             incompatible_actions: Mutex::new(HashSet::new()),
+            control_session: Mutex::new(wyj_computer::ControlSession::new("app_computer")),
             post_action_observe: PostActionObserve::None,
             auto_screenshot_max_dim: 960,
             settle_ms: 200,
@@ -235,6 +238,10 @@ impl AppComputerTool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(window_id, 0);
+        self.control_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_observation();
         let display = serde_json::to_string_pretty(&serde_json::json!({
             "window": crate::window_capture::window_for_model(&target),
             "capture": {
@@ -302,7 +309,20 @@ impl AppComputerTool {
         &self,
         target: &WindowTarget,
         action: &str,
+        fingerprint: &str,
     ) -> Result<(wyj_computer::activity::InputLease, u32)> {
+        if let wyj_computer::GateDecision::Block(reason) = self
+            .control_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .evaluate_action(&wyj_computer::GateAction::SemanticAction {
+                intent: action.to_string(),
+                target: format!("{}:{}:{}", target.app_name, target.window_id, fingerprint),
+                expected_effect: target.title.clone(),
+            })
+        {
+            return Err(anyhow!(reason));
+        }
         if self
             .incompatible_actions
             .lock()
@@ -779,7 +799,7 @@ impl AppComputerTool {
             ));
         }
 
-        let (lease, frontmost_before) = match self.begin_mutation(&current, "press_menu") {
+        let (lease, frontmost_before) = match self.begin_mutation(&current, "press_menu", "menu") {
             Ok(guard) => guard,
             Err(error) => return error_result(error),
         };
@@ -917,10 +937,11 @@ impl AppComputerTool {
         };
         let kind = click_kind_from(input);
 
-        let (lease, frontmost_before) = match self.begin_mutation(&target, "drag") {
-            Ok(guard) => guard,
-            Err(error) => return error_result(error),
-        };
+        let (lease, frontmost_before) =
+            match self.begin_mutation(&target, "drag", &format!("{from:?}->{to:?}")) {
+                Ok(guard) => guard,
+                Err(error) => return error_result(error),
+            };
         // 起点遮挡检测与点击同源：HID 事件按 z-order 命中，窗口被盖住时
         // 拖走的是盖住它的那个窗口里的东西。
         if let Some(occluder) = wyj_computer::occlusion::occlusion_of(target.window_id)
@@ -992,7 +1013,7 @@ impl AppComputerTool {
             Some(combo) if !combo.trim().is_empty() => combo,
             _ => return ToolResult::err("missing required field `key`"),
         };
-        let (lease, frontmost_before) = match self.begin_mutation(&target, "key") {
+        let (lease, frontmost_before) = match self.begin_mutation(&target, "key", combo) {
             Ok(guard) => guard,
             Err(error) => return error_result(error),
         };
@@ -1086,10 +1107,11 @@ impl AppComputerTool {
             Err(error) => return error_result(error),
         };
 
-        let (lease, frontmost_before) = match self.begin_mutation(&target, action_name) {
-            Ok(guard) => guard,
-            Err(error) => return error_result(error),
-        };
+        let (lease, frontmost_before) =
+            match self.begin_mutation(&target, action_name, &format!("{reference:?}")) {
+                Ok(guard) => guard,
+                Err(error) => return error_result(error),
+            };
         // 重新遍历并按序号定位：句柄绝不跨 crate 边界（AXUIElement 非 Send/Sync），
         // 定位与使用都在 `wyj_computer` 内部一次完成。指纹一并传进去，让
         // 「树变了但序号还在范围内」在真正执行动作之前被拒掉。
@@ -1162,10 +1184,11 @@ impl AppComputerTool {
             Ok(coordinate) => coordinate,
             Err(error) => return error_result(error),
         };
-        let (lease, frontmost_before) = match self.begin_mutation(&target, action_name) {
-            Ok(guard) => guard,
-            Err(error) => return error_result(error),
-        };
+        let (lease, frontmost_before) =
+            match self.begin_mutation(&target, action_name, &format!("({x},{y})")) {
+                Ok(guard) => guard,
+                Err(error) => return error_result(error),
+            };
         let action_result = action(&target, global_x, global_y);
         wyj_computer::telemetry::record_background_action();
         if let Err(error) = self.finish_mutation(&target, action_name, &lease, frontmost_before) {
@@ -2643,6 +2666,9 @@ fn error_result(error: impl std::fmt::Display) -> ToolResult {
         "screen_locked",
         "input_monitor_unavailable",
         "accessibility_permission_required",
+        "repeated_action_blocked",
+        "frame_drift_cancelled",
+        "session_blocked",
     ]
     .into_iter()
     .find(|code| message.contains(code))

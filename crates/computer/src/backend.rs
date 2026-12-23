@@ -171,6 +171,11 @@ pub fn capture_window_by_name(query: &str, max_dim: u32) -> Result<Capture> {
     let win = windows
         .into_iter()
         .filter(|w| !w.is_minimized().unwrap_or(true))
+        .filter(|w| {
+            w.id()
+                .map(|id| !crate::hud::is_excluded_window_id(id))
+                .unwrap_or(true)
+        })
         .find(|w| {
             w.title().unwrap_or_default().to_lowercase().contains(&q)
                 || w.app_name().unwrap_or_default().to_lowercase().contains(&q)
