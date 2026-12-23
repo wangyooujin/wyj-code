@@ -28,7 +28,7 @@ pub enum ProviderErrorKind {
 }
 
 #[derive(Debug, Clone, Error)]
-#[error("{kind:?}: {redacted_message}")]
+#[error("{}", self.format_display())]
 pub struct ProviderError {
     pub kind: ProviderErrorKind,
     pub provider_status: Option<u16>,
@@ -41,6 +41,29 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
+    fn format_display(&self) -> String {
+        let mut meta = Vec::new();
+        if let Some(status) = self.provider_status {
+            meta.push(format!("HTTP {status}"));
+        }
+        if let Some(param) = self.parameter.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(format!("param={param}"));
+        }
+        if let Some(request_id) = self.request_id.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(format!("request_id={request_id}"));
+        }
+        if meta.is_empty() {
+            format!("{:?}: {}", self.kind, self.redacted_message)
+        } else {
+            format!(
+                "{:?} ({}): {}",
+                self.kind,
+                meta.join(", "),
+                self.redacted_message
+            )
+        }
+    }
+
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
         let mut message = message.into();
         const MAX_MESSAGE_CHARS: usize = 2_000;
@@ -371,5 +394,21 @@ mod tests {
             r#"{"error":{"message":"messages must alternate user and assistant"}}"#,
         );
         assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+    }
+
+    #[test]
+    fn display_includes_http_status_param_and_request_id() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-request-id", "req-42".parse().unwrap());
+        let error = ProviderError::from_http(
+            reqwest::StatusCode::BAD_REQUEST,
+            &headers,
+            r#"{"error":{"message":"image exceeds 5 MB","param":"messages.0.content"}}"#,
+        );
+        let rendered = error.to_string();
+        assert!(rendered.contains("HTTP 400"), "{rendered}");
+        assert!(rendered.contains("param=messages.0.content"), "{rendered}");
+        assert!(rendered.contains("request_id=req-42"), "{rendered}");
+        assert!(rendered.contains("image exceeds 5 MB"), "{rendered}");
     }
 }

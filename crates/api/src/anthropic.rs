@@ -485,35 +485,50 @@ fn to_api_messages(messages: &[Message], vision: bool) -> Vec<ApiMessage> {
                             // 结构化多块内容：text 原样、image 转 Anthropic 原生
                             // image source 结构（tool_result 内嵌图片块）；
                             // 非多模态模型（Profile.vision=false）降级为占位文本
-                            crate::types::ToolResultContent::Parts(parts) => Value::Array(
-                                parts
-                                    .iter()
-                                    .map(|p| match p {
-                                        crate::types::ToolResultPart::Text { text } => {
-                                            serde_json::json!({"type": "text", "text": text})
-                                        }
-                                        crate::types::ToolResultPart::Image {
-                                            media_type,
-                                            data,
-                                        } if vision => serde_json::json!({
-                                            "type": "image",
-                                            "source": {
-                                                "type": "base64",
-                                                "media_type": media_type,
-                                                "data": data,
+                            crate::types::ToolResultContent::Parts(parts) => {
+                                let has_non_empty = parts.iter().any(|p| match p {
+                                    crate::types::ToolResultPart::Text { text } => !text.is_empty(),
+                                    crate::types::ToolResultPart::Image { .. } => true,
+                                });
+                                Value::Array(
+                                    parts
+                                        .iter()
+                                        .filter(|p| {
+                                            !has_non_empty
+                                                || !matches!(
+                                                    p,
+                                                    crate::types::ToolResultPart::Text { text }
+                                                        if text.is_empty()
+                                                )
+                                        })
+                                        .map(|p| match p {
+                                            crate::types::ToolResultPart::Text { text } => {
+                                                serde_json::json!({"type": "text", "text": text})
                                             }
-                                        }),
-                                        crate::types::ToolResultPart::Image {
-                                            media_type, ..
-                                        } => serde_json::json!({
-                                            "type": "text",
-                                            "text": format!(
-                                                "[image omitted: model does not support vision ({media_type})]"
-                                            )
-                                        }),
-                                    })
-                                    .collect(),
-                            ),
+                                            crate::types::ToolResultPart::Image {
+                                                media_type,
+                                                data,
+                                            } if vision => serde_json::json!({
+                                                "type": "image",
+                                                "source": {
+                                                    "type": "base64",
+                                                    "media_type": media_type,
+                                                    "data": data,
+                                                }
+                                            }),
+                                            crate::types::ToolResultPart::Image {
+                                                media_type,
+                                                ..
+                                            } => serde_json::json!({
+                                                "type": "text",
+                                                "text": format!(
+                                                    "[image omitted: model does not support vision ({media_type})]"
+                                                )
+                                            }),
+                                        })
+                                        .collect(),
+                                )
+                            }
                             crate::types::ToolResultContent::Blocks(b) => Value::Array(b.clone()),
                         };
                         ApiContentBlock::ToolResult {
@@ -549,7 +564,21 @@ fn to_api_messages(messages: &[Message], vision: bool) -> Vec<ApiMessage> {
                         ApiContentBlock::RedactedThinking { data: data.clone() }
                     }
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            // Anthropic 拒绝空 text 块（`text content blocks must be non-empty`）。
+            // 消息里存在其它非空块（如纯附图消息里的 Image 块）时剔除空文本块，
+            // 保留全空消息的兜底形态以免变成空 content 数组。
+            let has_non_empty = content
+                .iter()
+                .any(|b| !matches!(b, ApiContentBlock::Text { text, .. } if text.is_empty()));
+            let content = if has_non_empty {
+                content
+                    .into_iter()
+                    .filter(|b| !matches!(b, ApiContentBlock::Text { text, .. } if text.is_empty()))
+                    .collect()
+            } else {
+                content
+            };
             ApiMessage { role, content }
         })
         .collect()
@@ -618,32 +647,52 @@ async fn send_anthropic_request(
     .await
 }
 
-/// 判定一次 4xx 是否属于「这个可选参数/头我不认」。
+const CACHE_FEATURE_KEYWORDS: &[&str] = &[
+    "cache_control",
+    "prompt-caching",
+    "prompt_caching",
+    "anthropic-beta",
+    "ephemeral",
+    "beta",
+];
+
+const SERVER_CM_FEATURE_KEYWORDS: &[&str] = &[
+    "context_management",
+    "context-management",
+    "clear_tool_uses",
+    "clear_thinking",
+];
+
+/// 判定一次 400 是否明确指向某个可选增强参数/头（`cache_control` / beta 头，
+/// 或 `context_management`）。
 ///
-/// 用于两处自动降级：`cache_control` / caching beta 头被拒，以及
-/// `context_management` 被拒。两者都是**可选增强**，端点不支持时应当摘掉
-/// 重试而不是让整轮对话失败。
-///
-/// 必须排除 `ContextLengthExceeded`：它也是 400，但语义是
-/// 「提示词太长」，正确反应是上层强制压缩（`agent.rs` 的
-/// `ContextLengthExceeded` 恢复路径）而不是摘掉增强项。若把它误判成
-/// 参数不支持，用户会遇到「上下文一满就再也不用缓存了」这种莫名其妙的降级。
-///
-/// 只认 `UnsupportedParameter` 与 `InvalidRequest` 两类：前者是端点明确说不认识
-/// 该参数，后者是「无法解析请求」——`cache_control` / `context_management`
-/// 写坏或 beta 头不被接受时都落在这里。其余 400（如 tool schema 非法）不降级，
-/// 避免把真实 bug 掩盖成「端点不支持」。
+/// 必须排除 `ContextLengthExceeded` 与普通内容错误（如多图超限、格式非法、
+/// 空文本块）：旧实现匹配了全部 400 `InvalidRequest`，导致任意图片 400 都会
+/// 误关当前进程的 `server_context_management` 与 `prompt_cache`，并把大图请求
+/// 原样重发 3 次。
+fn is_feature_unsupported_rejection(err: &anyhow::Error, keywords: &[&str]) -> bool {
+    let Some(e) = err.downcast_ref::<crate::error::ProviderError>() else {
+        return false;
+    };
+    if e.provider_status != Some(400)
+        || !matches!(
+            e.kind,
+            crate::error::ProviderErrorKind::UnsupportedParameter
+                | crate::error::ProviderErrorKind::InvalidRequest
+        )
+    {
+        return false;
+    }
+    let param_lower = e.parameter.as_deref().unwrap_or("").to_ascii_lowercase();
+    let msg_lower = e.redacted_message.to_ascii_lowercase();
+    keywords
+        .iter()
+        .any(|kw| param_lower.contains(kw) || msg_lower.contains(kw))
+}
+
+#[cfg(test)]
 fn is_unsupported_parameter_rejection(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<crate::error::ProviderError>()
-        .map(|e| {
-            e.provider_status == Some(400)
-                && matches!(
-                    e.kind,
-                    crate::error::ProviderErrorKind::UnsupportedParameter
-                        | crate::error::ProviderErrorKind::InvalidRequest
-                )
-        })
-        .unwrap_or(false)
+    is_feature_unsupported_rejection(err, CACHE_FEATURE_KEYWORDS)
 }
 
 fn parse_stop_reason(s: &str) -> StopReason {
@@ -816,7 +865,7 @@ impl Provider for AnthropicProvider {
         if server_cm_active
             && attempt
                 .as_ref()
-                .is_err_and(is_unsupported_parameter_rejection)
+                .is_err_and(|e| is_feature_unsupported_rejection(e, SERVER_CM_FEATURE_KEYWORDS))
         {
             if self
                 .server_cm_disabled
@@ -848,7 +897,8 @@ impl Provider for AnthropicProvider {
         let resp = match attempt {
             Ok(resp) => resp,
             Err(err) => {
-                if !(cache_active && is_unsupported_parameter_rejection(&err)) {
+                if !(cache_active && is_feature_unsupported_rejection(&err, CACHE_FEATURE_KEYWORDS))
+                {
                     return Err(err);
                 }
                 if self
@@ -1044,6 +1094,54 @@ mod tests {
         let json = serde_json::to_string(&to_api_messages(&msgs, false)).unwrap();
         assert!(!json.contains(r#""type":"image""#));
         assert!(json.contains("image omitted"));
+    }
+
+    #[test]
+    fn image_only_user_message_with_empty_text_omits_empty_text_block() {
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: String::new(),
+                },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "aGVsbG8=".into(),
+                },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "d29ybGQ=".into(),
+                },
+            ],
+        }];
+        let api = to_api_messages(&msgs, true);
+        assert_eq!(api[0].content.len(), 2);
+        let json = serde_json::to_string(&api).unwrap();
+        assert!(!json.contains(r#""text":"""#), "{json}");
+    }
+
+    #[test]
+    fn tool_result_parts_with_empty_text_and_images_omits_empty_text() {
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: ToolResultContent::Parts(vec![
+                    ToolResultPart::Text {
+                        text: String::new(),
+                    },
+                    ToolResultPart::Image {
+                        media_type: "image/png".into(),
+                        data: "aGVsbG8=".into(),
+                    },
+                ]),
+                is_error: false,
+            }],
+        }];
+        let api = to_api_messages(&msgs, true);
+        let json = serde_json::to_string(&api).unwrap();
+        assert!(!json.contains(r#""text":"""#), "{json}");
+        assert!(json.contains(r#""type":"image""#), "{json}");
     }
 
     #[test]
@@ -1341,6 +1439,53 @@ mod tests {
             r#"{"error":{"message":"unsupported parameter"}}"#,
         ));
         assert!(!is_unsupported_parameter_rejection(&err));
+    }
+
+    #[test]
+    fn image_400_does_not_disable_prompt_cache_or_context_management() {
+        let headers = reqwest::header::HeaderMap::new();
+        for body in [
+            r#"{"error":{"type":"invalid_request_error","message":"image exceeds 5 MB maximum"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"invalid params: too many images"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"text content blocks must be non-empty"}}"#,
+        ] {
+            let err = anyhow::Error::new(crate::error::ProviderError::from_http(
+                reqwest::StatusCode::BAD_REQUEST,
+                &headers,
+                body,
+            ));
+            assert!(
+                !is_feature_unsupported_rejection(&err, CACHE_FEATURE_KEYWORDS),
+                "cache should not downgrade on: {body}"
+            );
+            assert!(
+                !is_feature_unsupported_rejection(&err, SERVER_CM_FEATURE_KEYWORDS),
+                "server_cm should not downgrade on: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_and_cm_specific_400_still_trigger_downgrade() {
+        let headers = reqwest::header::HeaderMap::new();
+        let cache_err = anyhow::Error::new(crate::error::ProviderError::from_http(
+            reqwest::StatusCode::BAD_REQUEST,
+            &headers,
+            r#"{"error":{"message":"invalid params, unknown field: cache_control"}}"#,
+        ));
+        assert!(is_feature_unsupported_rejection(
+            &cache_err,
+            CACHE_FEATURE_KEYWORDS
+        ));
+        let cm_err = anyhow::Error::new(crate::error::ProviderError::from_http(
+            reqwest::StatusCode::BAD_REQUEST,
+            &headers,
+            r#"{"error":{"message":"unsupported parameter","param":"context_management"}}"#,
+        ));
+        assert!(is_feature_unsupported_rejection(
+            &cm_err,
+            SERVER_CM_FEATURE_KEYWORDS
+        ));
     }
 
     // ── system 分段与 prompt cache 断点 ─────────────────────────────────
