@@ -293,10 +293,12 @@ impl AgentCoreConfig {
 }
 
 /// 条件常驻工具：只有注册表里**确实有**才进 `core_tools`，避免未启用的
-/// computer / TodoWrite 占每轮 schema。Web* / AskQuestion / Memory 故意不在
-/// 这里——走 ToolSearch，把固定预填压到编码主路径。
+/// computer / TodoWrite 占每轮 schema。`AskQuestion` 必须常驻——被折进
+/// ToolSearch 后模型在请求里看不到 schema，调研/澄清场景会退回纯文字提问。
+/// Web* / Memory 仍走 ToolSearch，把固定预填压到编码主路径。
 const CONDITIONAL_CORE_TOOLS: &[&str] = &[
     "TodoWrite",
+    "AskQuestion",
     "EnterPlanMode",
     "ExitPlanMode",
     "window_capture",
