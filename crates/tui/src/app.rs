@@ -3678,7 +3678,12 @@ async fn build_user_blocks(text: String, attachments: Vec<Attachment>) -> Vec<Co
     if attachments.is_empty() {
         return vec![ContentBlock::Text { text }];
     }
-    let mut blocks = vec![ContentBlock::Text { text }];
+    // 纯附图且未输入文字时不塞空 text 块：Anthropic 等严格端点会拒绝
+    // `{"type":"text","text":""}` 并返回 400。
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(ContentBlock::Text { text });
+    }
     for att in attachments {
         match att {
             Attachment::Image {

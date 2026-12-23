@@ -6,8 +6,67 @@ use super::*;
 
 // ── 附件辅助函数 ──────────────────────────────────────────────────────────────
 
-/// 将 arboard 返回的 RGBA 字节编码为 PNG 字节序列
-pub(super) fn encode_rgba_to_png(bytes: &[u8], width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+/// 剪贴板图片长边像素上限：与主流视觉模型推荐分辨率对齐，避免 Retina
+/// 原始截图（动辄 3000×2000+）直接以未缩放 PNG 编码，多张叠加后触发服务端
+/// 400/413 或体积限制。
+pub(super) const MAX_CLIPBOARD_IMAGE_DIM: u32 = 1568;
+/// 单张剪贴板图片编码后 PNG 字节上限（base64 后约 4MB，低于 Anthropic 单图
+/// 5MB 硬限制，也为同一请求附带多张图留出余量）。
+pub(super) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 3_000_000;
+const MIN_CLIPBOARD_IMAGE_DIM: u32 = 256;
+
+fn fit_within(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= max_dim {
+        return (width, height);
+    }
+    let scale = max_dim as f64 / longest as f64;
+    let new_w = ((width as f64 * scale).round() as u32).max(1);
+    let new_h = ((height as f64 * scale).round() as u32).max(1);
+    (new_w, new_h)
+}
+
+/// 盒式滤波（区域均值）缩放 RGBA8 像素缓冲，避免邻近采样导致截图文字锯齿难辨。
+fn downscale_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let src_w_us = src_w as usize;
+    let src_h_us = src_h as usize;
+    let dst_w_us = dst_w as usize;
+    let dst_h_us = dst_h as usize;
+    let mut dst = vec![0u8; dst_w_us * dst_h_us * 4];
+    for dy in 0..dst_h_us {
+        let sy0 = (dy as u64 * src_h_us as u64 / dst_h_us as u64) as usize;
+        let sy1 = ((dy as u64 + 1) * src_h_us as u64 / dst_h_us as u64)
+            .max(sy0 as u64 + 1)
+            .min(src_h_us as u64) as usize;
+        for dx in 0..dst_w_us {
+            let sx0 = (dx as u64 * src_w_us as u64 / dst_w_us as u64) as usize;
+            let sx1 = ((dx as u64 + 1) * src_w_us as u64 / dst_w_us as u64)
+                .max(sx0 as u64 + 1)
+                .min(src_w_us as u64) as usize;
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row = sy * src_w_us;
+                for sx in sx0..sx1 {
+                    let idx = (row + sx) * 4;
+                    sum[0] += src[idx] as u64;
+                    sum[1] += src[idx + 1] as u64;
+                    sum[2] += src[idx + 2] as u64;
+                    sum[3] += src[idx + 3] as u64;
+                    count += 1;
+                }
+            }
+            let out_idx = (dy * dst_w_us + dx) * 4;
+            dst[out_idx] = (sum[0] / count) as u8;
+            dst[out_idx + 1] = (sum[1] / count) as u8;
+            dst[out_idx + 2] = (sum[2] / count) as u8;
+            dst[out_idx + 3] = (sum[3] / count) as u8;
+        }
+    }
+    dst
+}
+
+fn encode_rgba_raw_png(bytes: &[u8], width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut encoder = png::Encoder::new(&mut buf, width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -16,6 +75,48 @@ pub(super) fn encode_rgba_to_png(bytes: &[u8], width: u32, height: u32) -> anyho
     writer.write_image_data(bytes)?;
     drop(writer);
     Ok(buf)
+}
+
+/// 将 arboard 返回的 RGBA 字节编码为 PNG 字节序列；超长边或超体积上限时
+/// 按比例下采样（始终从原始像素重采样，避免多次缩放模糊）。
+pub(super) fn encode_rgba_to_png(bytes: &[u8], width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        anyhow::bail!("剪贴板图片尺寸非法: {width}x{height}");
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("剪贴板图片尺寸溢出: {width}x{height}"))?;
+    if bytes.len() != expected {
+        anyhow::bail!(
+            "剪贴板图片字节长度不匹配: 实际 {}，期望 {} ({width}x{height} RGBA)",
+            bytes.len(),
+            expected
+        );
+    }
+
+    let (mut cur_w, mut cur_h) = fit_within(width, height, MAX_CLIPBOARD_IMAGE_DIM);
+    loop {
+        let encoded = if cur_w == width && cur_h == height {
+            encode_rgba_raw_png(bytes, cur_w, cur_h)?
+        } else {
+            let scaled = downscale_rgba(bytes, width, height, cur_w, cur_h);
+            encode_rgba_raw_png(&scaled, cur_w, cur_h)?
+        };
+        let cur_max = cur_w.max(cur_h);
+        if encoded.len() <= MAX_CLIPBOARD_IMAGE_BYTES || cur_max <= MIN_CLIPBOARD_IMAGE_DIM {
+            return Ok(encoded);
+        }
+        let next_max = ((cur_max as f64) * 0.75)
+            .floor()
+            .max(MIN_CLIPBOARD_IMAGE_DIM as f64) as u32;
+        let (next_w, next_h) = fit_within(width, height, next_max);
+        if (next_w, next_h) == (cur_w, cur_h) {
+            return Ok(encoded);
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+    }
 }
 
 #[derive(Debug)]
@@ -1906,6 +2007,67 @@ mod clipboard_paste_tests {
                 && second_type == "image/jpeg"
                 && second == "second"
         ));
+    }
+
+    #[tokio::test]
+    async fn image_only_attachments_omit_empty_text_block() {
+        let attachments = vec![
+            Attachment::Image {
+                media_type: "image/png".to_string(),
+                data: "first".to_string(),
+                preview_label: "1×1".to_string(),
+            },
+            Attachment::Image {
+                media_type: "image/png".to_string(),
+                data: "second".to_string(),
+                preview_label: "2×2".to_string(),
+            },
+        ];
+
+        let blocks = build_user_blocks(String::new(), attachments).await;
+
+        assert!(matches!(
+            blocks.as_slice(),
+            [
+                ContentBlock::Image { data: first, .. },
+                ContentBlock::Image { data: second, .. },
+            ] if first == "first" && second == "second"
+        ));
+    }
+
+    #[test]
+    fn oversized_rgba_is_downscaled_before_png_encoding() {
+        let width = 3200u32;
+        let height = 1600u32;
+        let rgba = vec![128u8; (width * height * 4) as usize];
+
+        let encoded = encode_rgba_to_png(&rgba, width, height).expect("encode ok");
+        let decoder = png::Decoder::new(encoded.as_slice());
+        let reader = decoder.read_info().expect("decode png header");
+        let info = reader.info();
+        assert_eq!(info.width, MAX_CLIPBOARD_IMAGE_DIM);
+        assert_eq!(info.height, MAX_CLIPBOARD_IMAGE_DIM / 2);
+        assert!(encoded.len() <= MAX_CLIPBOARD_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn small_rgba_keeps_original_dimensions() {
+        let width = 320u32;
+        let height = 180u32;
+        let rgba = vec![64u8; (width * height * 4) as usize];
+
+        let encoded = encode_rgba_to_png(&rgba, width, height).expect("encode ok");
+        let decoder = png::Decoder::new(encoded.as_slice());
+        let reader = decoder.read_info().expect("decode png header");
+        let info = reader.info();
+        assert_eq!(info.width, width);
+        assert_eq!(info.height, height);
+    }
+
+    #[test]
+    fn invalid_rgba_buffer_length_returns_error() {
+        assert!(encode_rgba_to_png(&[0u8; 12], 2, 2).is_err());
+        assert!(encode_rgba_to_png(&[], 0, 10).is_err());
     }
 
     // ── 应用内文本选择 ────────────────────────────────────────────────
