@@ -41,6 +41,18 @@ pub struct CapabilityCacheRecord {
     /// 整体失效。
     #[serde(default)]
     pub variant: VendorVariant,
+    /// 自动探测到的可用思考档位（按强弱阶梯排序）。`None` = 尚未探测。
+    #[serde(default)]
+    pub probed_effort_levels: Option<Vec<crate::thinking::ReasoningEffort>>,
+    /// 自动探测到的「能否关闭思考」。`None` = 尚未探测。
+    #[serde(default)]
+    pub probed_can_disable_thinking: Option<bool>,
+    /// 官方 `/models` 接口或探测获取的上下文窗口上限。
+    #[serde(default)]
+    pub probed_context_window: Option<u32>,
+    /// 官方 `/models` 接口或探测获取的单次输出上限。
+    #[serde(default)]
+    pub probed_max_output_tokens: Option<u32>,
 }
 
 pub struct CapabilityCache {
@@ -110,8 +122,73 @@ impl CapabilityCache {
             expires_at: now + self.ttl,
             rejected_parameters: Vec::new(),
             variant: VendorVariant::default(),
+            probed_effort_levels: None,
+            probed_can_disable_thinking: None,
+            probed_context_window: None,
+            probed_max_output_tokens: None,
         };
         self.write_record(&record)
+    }
+
+    /// 合并写入自动探测到的思考档位与关闭开关结果，保留已有字段。
+    pub fn store_thinking_probe(
+        &self,
+        identity: &ModelIdentity,
+        effort_levels: Vec<crate::thinking::ReasoningEffort>,
+        can_disable_thinking: bool,
+    ) -> Result<CapabilityCacheRecord> {
+        let identity = identity.clone().sanitized();
+        let mut record = self.load_or_stub(&identity);
+        let now = Utc::now();
+        record.probed_at = now;
+        record.expires_at = now + self.ttl;
+        record.probed_effort_levels = Some(effort_levels);
+        record.probed_can_disable_thinking = Some(can_disable_thinking);
+        self.write_record(&record)
+    }
+
+    /// 合并写入从官方 `/models` 接口获取的容量元数据，保留已有字段。
+    pub fn store_capacity_metadata(
+        &self,
+        identity: &ModelIdentity,
+        context_window: Option<u32>,
+        max_output_tokens: Option<u32>,
+    ) -> Result<Option<CapabilityCacheRecord>> {
+        if context_window.is_none() && max_output_tokens.is_none() {
+            return Ok(None);
+        }
+        let identity = identity.clone().sanitized();
+        let mut record = self.load_or_stub(&identity);
+        let now = Utc::now();
+        record.expires_at = now + self.ttl;
+        if context_window.is_some() {
+            record.probed_context_window = context_window;
+        }
+        if max_output_tokens.is_some() {
+            record.probed_max_output_tokens = max_output_tokens;
+        }
+        self.write_record(&record).map(Some)
+    }
+
+    fn load_or_stub(&self, identity: &ModelIdentity) -> CapabilityCacheRecord {
+        if let Ok(Some(existing)) = self.load(identity) {
+            return existing;
+        }
+        let now = Utc::now();
+        CapabilityCacheRecord {
+            probe_version: PROBE_VERSION,
+            fingerprint: Self::fingerprint(identity),
+            identity: identity.clone(),
+            capabilities: crate::ModelCapabilities::conservative(200_000, 32_000),
+            probed_at: now,
+            expires_at: now + self.ttl,
+            rejected_parameters: Vec::new(),
+            variant: VendorVariant::default(),
+            probed_effort_levels: None,
+            probed_can_disable_thinking: None,
+            probed_context_window: None,
+            probed_max_output_tokens: None,
+        }
     }
 
     /// 写入已有 record（含更新后的 rejected_parameters）。原 store() 仅在
@@ -162,6 +239,10 @@ impl CapabilityCache {
                         expires_at: now + self.ttl,
                         rejected_parameters: Vec::new(),
                         variant: VendorVariant::default(),
+                        probed_effort_levels: None,
+                        probed_can_disable_thinking: None,
+                        probed_context_window: None,
+                        probed_max_output_tokens: None,
                     }
                 })
             } else {
@@ -180,6 +261,10 @@ impl CapabilityCache {
                     expires_at: now + self.ttl,
                     rejected_parameters: Vec::new(),
                     variant: VendorVariant::default(),
+                    probed_effort_levels: None,
+                    probed_can_disable_thinking: None,
+                    probed_context_window: None,
+                    probed_max_output_tokens: None,
                 }
             };
             // 已记录过同 parameter 不重复写
@@ -306,6 +391,44 @@ mod tests {
         let mut changed = resolution.identity;
         changed.model.push_str("-new");
         assert!(cache.load(&changed).unwrap().is_none());
+    }
+
+    #[test]
+    fn store_thinking_probe_and_capacity_metadata_merge_without_clobbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            base_url: "https://api.minimaxi.com/anthropic".to_string(),
+            model: "DeepSeek-v4.1-flash".to_string(),
+            ..Profile::default()
+        };
+        let identity = ModelCatalog::resolve(&profile, None).identity;
+        let cache = CapabilityCache::new(dir.path());
+
+        cache
+            .store_capacity_metadata(&identity, Some(128_000), Some(16_384))
+            .unwrap();
+        cache
+            .store_thinking_probe(
+                &identity,
+                vec![
+                    crate::thinking::ReasoningEffort::Low,
+                    crate::thinking::ReasoningEffort::High,
+                ],
+                false,
+            )
+            .unwrap();
+
+        let loaded = cache.load(&identity).unwrap().unwrap();
+        assert_eq!(loaded.probed_context_window, Some(128_000));
+        assert_eq!(loaded.probed_max_output_tokens, Some(16_384));
+        assert_eq!(
+            loaded.probed_effort_levels,
+            Some(vec![
+                crate::thinking::ReasoningEffort::Low,
+                crate::thinking::ReasoningEffort::High,
+            ])
+        );
+        assert_eq!(loaded.probed_can_disable_thinking, Some(false));
     }
 
     #[test]

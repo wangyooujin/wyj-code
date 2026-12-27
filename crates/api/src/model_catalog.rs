@@ -123,6 +123,8 @@ fn apply_rejected_parameters(
                 | "interleaved_thinking"
                 | "reasoning_effort"
                 | "thinking_switch"
+                | "output_config"
+                | "effort"
         )
     });
     if blocked {
@@ -482,6 +484,105 @@ fn normalize_vendor(vendor: &str) -> String {
         "qwen" | "bailian" | "alibaba" => "alibaba".to_string(),
         "doubao" | "volcengine" | "ark" => "volcengine".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// 根据「协议 × 厂商 × 模型 × 能力缓存」动态计算出的最佳运行时参数。
+///
+/// 覆盖截图中的全部 6 项，并同时支持 Anthropic 和 OpenAI 两种线协议：
+/// - `context_window` / `max_output_tokens`
+/// - `max_tools_per_turn`
+/// - `thinking_budget`
+/// - `interleaved_thinking`
+/// - `recommended_effort`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoModelConfig {
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub max_tools_per_turn: usize,
+    pub thinking_budget: Option<u32>,
+    pub interleaved_thinking: bool,
+    pub recommended_effort: Option<String>,
+}
+
+/// 统一计算某 `profile + model` 在当前协议下的最佳运行时配置。
+///
+/// 不会修改磁盘上的 `config.toml`，仅用于内存运行时（切换模型 / 重建 Agent）。
+pub fn resolve_auto_model_config(
+    profile: &Profile,
+    model: &str,
+    cache: Option<&CapabilityCache>,
+) -> AutoModelConfig {
+    let resolution = ModelCatalog::resolve_with_cache(profile, Some(model), cache);
+    let identity = &resolution.identity;
+    let cached_record = cache.and_then(|c| c.load(identity).ok().flatten());
+    let cached_cap = cached_record
+        .as_ref()
+        .map(|r| (r.probed_context_window, r.probed_max_output_tokens));
+
+    // 1. 容量：官方 `/models` 元数据缓存 > 静态推荐表
+    let auto_cap = crate::models::resolve_auto_capacity(model, None, cached_cap);
+    let context_window = auto_cap.map(|c| c.context_window);
+    let max_output_tokens = auto_cap.map(|c| c.max_output_tokens);
+    let effective_max_out = max_output_tokens.unwrap_or(profile.max_tokens);
+
+    // 2. 每轮工具数上限：实测并发 > 能力目录并发 > 主流支持并发厂商 > 保守单工具
+    let max_tools_per_turn = if !resolution.capabilities.tool_calling.value {
+        1
+    } else if resolution.capabilities.parallel_tool_calls.value {
+        DEFAULT_PARALLEL_MAX_TOOLS
+    } else if matches!(
+        identity.vendor.as_str(),
+        "anthropic" | "openai" | "deepseek" | "alibaba" | "zhipu" | "minimax" | "moonshot" | "volcengine"
+    ) {
+        DEFAULT_PARALLEL_MAX_TOOLS
+    } else {
+        1
+    };
+
+    // 3. 思考预算：仅在 `ThinkingSpec::budget_tokens_supported` 为真时启用，
+    //    并严格保证 `< max_output_tokens`（Anthropic 硬约束，防止 400）。
+    let spec = ThinkingSpec::for_vendor(&identity.vendor, &identity.wire_protocol, &identity.model);
+    let thinking_budget = if spec.budget_tokens_supported && effective_max_out > 2_048 {
+        let target = (effective_max_out / 2).clamp(4_096, 32_000);
+        Some(target.min(effective_max_out.saturating_sub(1_024)))
+    } else {
+        None
+    };
+
+    // 4. 交错思考：仅官方 Anthropic 端点且支持 thinking 时开启；
+    //    OpenAI 协议及第三方 Anthropic 兼容端点一律关闭，避免 beta header 400。
+    let is_official_anthropic = matches!(
+        identity.wire_protocol,
+        WireProtocol::AnthropicMessages
+    ) && identity.vendor == "anthropic"
+        && (identity.base_url.trim().is_empty()
+            || identity.base_url.contains("api.anthropic.com"));
+    let interleaved_thinking =
+        crate::thinking::should_emit_interleaved_beta(identity, is_official_anthropic);
+
+    // 5. 推荐思考强度档位：实测探测缓存优先，其次静态表；偏好 medium > high > low > 首项。
+    let available_levels: Vec<crate::thinking::ReasoningEffort> = cached_record
+        .as_ref()
+        .and_then(|r| r.probed_effort_levels.clone())
+        .unwrap_or_else(|| crate::thinking::supported_effort_levels(identity));
+    let recommended_effort = [
+        crate::thinking::ReasoningEffort::Medium,
+        crate::thinking::ReasoningEffort::High,
+        crate::thinking::ReasoningEffort::Low,
+    ]
+    .into_iter()
+    .find(|pref| available_levels.contains(pref))
+    .or_else(|| available_levels.first().copied())
+    .map(|l| l.as_str().to_string());
+
+    AutoModelConfig {
+        context_window,
+        max_output_tokens,
+        max_tools_per_turn,
+        thinking_budget,
+        interleaved_thinking,
+        recommended_effort,
     }
 }
 
@@ -1028,5 +1129,83 @@ mod parallel_policy_tests {
         }
         assert_eq!(count(&caps), 0);
         assert_eq!(caps.max_tools_per_turn, 4);
+    }
+
+    #[test]
+    fn auto_model_config_covers_anthropic_and_openai_protocols() {
+        // 1. 官方 Anthropic 端点：支持 budget、交错思考、并发工具、effort
+        let anthropic_official = Profile {
+            provider: Provider::Anthropic,
+            base_url: "https://api.anthropic.com".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            ..Profile::default()
+        };
+        let cfg_a = resolve_auto_model_config(&anthropic_official, "claude-sonnet-4-5", None);
+        assert_eq!(cfg_a.context_window, Some(200_000));
+        assert_eq!(cfg_a.max_output_tokens, Some(32_000));
+        assert_eq!(cfg_a.max_tools_per_turn, DEFAULT_PARALLEL_MAX_TOOLS);
+        assert_eq!(cfg_a.thinking_budget, Some(16_000));
+        assert!(cfg_a.interleaved_thinking);
+        assert_eq!(cfg_a.recommended_effort.as_deref(), Some("medium"));
+
+        // 2. 第三方 Anthropic 兼容端点（MiniMax）：无 budget、无交错思考，命中探测缓存后取缓存档位
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CapabilityCache::new(dir.path());
+        let minimax_profile = Profile {
+            provider: Provider::Anthropic,
+            base_url: "https://api.minimaxi.com/anthropic".to_string(),
+            model: "DeepSeek-v4.1-flash".to_string(),
+            ..Profile::default()
+        };
+        let identity = ModelCatalog::resolve(&minimax_profile, Some("DeepSeek-v4.1-flash")).identity;
+        cache
+            .store_thinking_probe(
+                &identity,
+                vec![
+                    crate::thinking::ReasoningEffort::Low,
+                    crate::thinking::ReasoningEffort::High,
+                ],
+                true,
+            )
+            .unwrap();
+        let cfg_m = resolve_auto_model_config(
+            &minimax_profile,
+            "DeepSeek-v4.1-flash",
+            Some(&cache),
+        );
+        assert_eq!(cfg_m.max_tools_per_turn, DEFAULT_PARALLEL_MAX_TOOLS);
+        assert_eq!(cfg_m.thinking_budget, None);
+        assert!(!cfg_m.interleaved_thinking);
+        assert_eq!(cfg_m.recommended_effort.as_deref(), Some("high"));
+
+        // 3. 官方 OpenAI 端点：无 budget、无交错思考、并发工具、effort
+        let openai_official = Profile {
+            provider: Provider::OpenAI,
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-5".to_string(),
+            ..Profile::default()
+        };
+        let cfg_o = resolve_auto_model_config(&openai_official, "gpt-5", None);
+        assert_eq!(cfg_o.context_window, Some(400_000));
+        assert_eq!(cfg_o.max_output_tokens, Some(128_000));
+        assert_eq!(cfg_o.max_tools_per_turn, DEFAULT_PARALLEL_MAX_TOOLS);
+        assert_eq!(cfg_o.thinking_budget, None);
+        assert!(!cfg_o.interleaved_thinking);
+        assert_eq!(cfg_o.recommended_effort.as_deref(), Some("medium"));
+
+        // 4. OpenAI 协议 DeepSeek：无 budget、无交错思考、并发工具、effort
+        let deepseek_profile = Profile {
+            provider: Provider::OpenAI,
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            ..Profile::default()
+        };
+        let cfg_d = resolve_auto_model_config(&deepseek_profile, "deepseek-chat", None);
+        assert_eq!(cfg_d.context_window, Some(64_000));
+        assert_eq!(cfg_d.max_output_tokens, Some(8_192));
+        assert_eq!(cfg_d.max_tools_per_turn, DEFAULT_PARALLEL_MAX_TOOLS);
+        assert_eq!(cfg_d.thinking_budget, None);
+        assert!(!cfg_d.interleaved_thinking);
+        assert_eq!(cfg_d.recommended_effort.as_deref(), Some("medium"));
     }
 }

@@ -89,6 +89,21 @@ impl EffortPickerDialog {
 pub fn resolve_effort_choices(cfg: &Config, model: &str) -> (Vec<String>, bool) {
     let profile = cfg.active_profile();
     let resolution = wyj_api::ModelCatalog::resolve(profile, Some(model));
+    if let Ok(base) = wyj_config::config_dir() {
+        let cache = wyj_api::CapabilityCache::new(&base);
+        if let Ok(Some(record)) = cache.load(&resolution.identity) {
+            if let Some(probed_levels) = record.probed_effort_levels {
+                let levels = probed_levels
+                    .into_iter()
+                    .map(|level| level.as_str().to_string())
+                    .collect::<Vec<_>>();
+                let can_disable = record
+                    .probed_can_disable_thinking
+                    .unwrap_or_else(|| wyj_api::can_disable_thinking(&resolution.identity));
+                return (levels, can_disable);
+            }
+        }
+    }
     let levels = wyj_api::supported_effort_levels(&resolution.identity)
         .into_iter()
         .map(|level| level.as_str().to_string())

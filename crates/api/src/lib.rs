@@ -8,6 +8,7 @@ pub mod error;
 pub mod model_catalog;
 pub mod models;
 pub mod openai;
+pub mod probe;
 pub mod prompt_policy;
 pub mod provider;
 pub mod request_plan;
@@ -22,11 +23,15 @@ pub use capability_cache::{CapabilityCache, CapabilityCacheRecord, PROBE_VERSION
 pub use doctor::ModelDoctorReport;
 pub use error::{ProviderError, ProviderErrorKind};
 pub use model_catalog::{
-    apply_parallel_policy, CatalogResolution, ModelCatalog, VerificationStatus,
-    DEFAULT_PARALLEL_MAX_TOOLS,
+    apply_parallel_policy, resolve_auto_model_config, AutoModelConfig, CatalogResolution,
+    ModelCatalog, VerificationStatus, DEFAULT_PARALLEL_MAX_TOOLS,
 };
-pub use models::{fetch_model_ids, infer_vendor, known_model_capacity, ModelCapacity};
+pub use models::{
+    fetch_model_descriptors, fetch_model_ids, infer_vendor, known_model_capacity,
+    parse_model_descriptor_json, resolve_auto_capacity, ModelCapacity, ModelDescriptor,
+};
 pub use openai::OpenAIProvider;
+pub use probe::{probe_thinking_capabilities, ThinkingProbeResult, PROBE_CANDIDATE_LEVELS};
 pub use prompt_policy::PromptPolicy;
 pub use provider::{Provider, SystemPrompt};
 pub use request_plan::*;

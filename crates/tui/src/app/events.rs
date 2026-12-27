@@ -717,6 +717,23 @@ impl AppState {
                 }
             }
 
+            AgentEvent::ThinkingProbeFinished {
+                model,
+                effort_levels,
+                can_disable,
+            } => {
+                // 若当前正好开着 `/effort` 面板且模型匹配，实时刷新可选档位。
+                if model == self.model_name {
+                    if let Some(dialog) = &mut self.effort_picker {
+                        dialog.levels = effort_levels;
+                        dialog.can_disable = can_disable;
+                        if dialog.selected >= dialog.item_count() {
+                            dialog.selected = dialog.item_count().saturating_sub(1);
+                        }
+                    }
+                }
+            }
+
             AgentEvent::McpRegistryFetched { result } => {
                 if let Some(dialog) = &mut self.mcp_dialog {
                     if matches!(dialog.overlay, McpOverlay::Searching) {

@@ -281,41 +281,74 @@ pub fn known_model_capacity(model: &str) -> Option<ModelCapacity> {
         .map(|(_, cap)| *cap)
 }
 
-#[derive(Deserialize)]
-struct OpenAiModelsResponse {
-    data: Vec<OpenAiModelEntry>,
+/// 拉取 `/models` 时解析出的模型描述符（ID + 可选的官方容量元数据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDescriptor {
+    pub id: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+}
+
+/// 从 `/models` 的单条 JSON 对象中尽力解析容量元数据。
+///
+/// 兼容常见字段名（OpenRouter / vLLM / LiteLLM / 新版代理端点）：
+/// - 上下文窗口：`context_length`, `context_window`, `max_context_length`, `input_token_limit`, `max_model_len`
+/// - 输出上限：`max_output_tokens`, `max_completion_tokens`, `output_token_limit`, `max_tokens`, `top_provider.max_completion_tokens`
+pub fn parse_model_descriptor_json(value: &serde_json::Value) -> Option<ModelDescriptor> {
+    let id = value.get("id")?.as_str()?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let read_u32 = |v: Option<&serde_json::Value>| -> Option<u32> {
+        v.and_then(|x| x.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+    };
+    let context_window = read_u32(value.get("context_length"))
+        .or_else(|| read_u32(value.get("context_window")))
+        .or_else(|| read_u32(value.get("max_context_length")))
+        .or_else(|| read_u32(value.get("input_token_limit")))
+        .or_else(|| read_u32(value.get("max_model_len")))
+        .or_else(|| read_u32(value.get("top_provider").and_then(|p| p.get("context_length"))));
+    let max_output_tokens = read_u32(value.get("max_output_tokens"))
+        .or_else(|| read_u32(value.get("max_completion_tokens")))
+        .or_else(|| read_u32(value.get("output_token_limit")))
+        .or_else(|| read_u32(value.get("max_tokens")))
+        .or_else(|| {
+            read_u32(
+                value
+                    .get("top_provider")
+                    .and_then(|p| p.get("max_completion_tokens")),
+            )
+        });
+    Some(ModelDescriptor {
+        id,
+        context_window,
+        max_output_tokens,
+    })
 }
 
 #[derive(Deserialize)]
-struct OpenAiModelEntry {
-    id: String,
+struct GenericModelsResponse {
+    #[serde(default)]
+    data: Vec<serde_json::Value>,
 }
 
-#[derive(Deserialize)]
-struct AnthropicModelsResponse {
-    data: Vec<AnthropicModelEntry>,
-}
-
-#[derive(Deserialize)]
-struct AnthropicModelEntry {
-    id: String,
-}
-
-/// 尽力而为地拉取供应商可用模型 ID 列表。
+/// 尽力而为地拉取供应商可用模型列表及可选的容量元数据。
 ///
 /// 第三方代理不一定实现模型列表接口，失败时返回 Err，调用方应展示内联错误
 /// 并允许用户继续手填模型名，而不是阻塞其他操作。
-pub async fn fetch_model_ids(
+pub async fn fetch_model_descriptors(
     provider: &Provider,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<ModelDescriptor>> {
     let base_url = base_url.trim_end_matches('/');
     if base_url.is_empty() {
         return Err(anyhow!("base_url 为空，无法拉取模型列表"));
     }
     let client = crate::stream_guard::build_client()?;
-    let ids: Vec<String> = match provider {
+    let parsed: GenericModelsResponse = match provider {
         Provider::OpenAI => {
             let url = format!("{base_url}/models");
             let resp = client
@@ -326,8 +359,7 @@ pub async fn fetch_model_ids(
                 .with_context(|| format!("请求 {url} 失败"))?
                 .error_for_status()
                 .with_context(|| format!("{url} 返回错误状态"))?;
-            let parsed: OpenAiModelsResponse = resp.json().await.context("解析模型列表响应失败")?;
-            parsed.data.into_iter().map(|e| e.id).collect()
+            resp.json().await.context("解析模型列表响应失败")?
         }
         Provider::Anthropic => {
             // base_url 常被用户按 OpenAI 习惯填成 `.../v1`（本文件的 vllm 模板就是），
@@ -346,15 +378,56 @@ pub async fn fetch_model_ids(
                 .with_context(|| format!("请求 {url} 失败"))?
                 .error_for_status()
                 .with_context(|| format!("{url} 返回错误状态"))?;
-            let parsed: AnthropicModelsResponse =
-                resp.json().await.context("解析模型列表响应失败")?;
-            parsed.data.into_iter().map(|e| e.id).collect()
+            resp.json().await.context("解析模型列表响应失败")?
         }
     };
-    if ids.is_empty() {
+    let descriptors: Vec<ModelDescriptor> = parsed
+        .data
+        .iter()
+        .filter_map(parse_model_descriptor_json)
+        .collect();
+    if descriptors.is_empty() {
         return Err(anyhow!("模型列表为空"));
     }
-    Ok(ids)
+    Ok(descriptors)
+}
+
+/// 尽力而为地拉取供应商可用模型 ID 列表（兼容旧调用方）。
+pub async fn fetch_model_ids(
+    provider: &Provider,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>> {
+    Ok(fetch_model_descriptors(provider, base_url, api_key)
+        .await?
+        .into_iter()
+        .map(|d| d.id)
+        .collect())
+}
+
+/// 结合「官方 `/models` 元数据 > 缓存 > 静态推荐表」解析模型推荐容量。
+pub fn resolve_auto_capacity(
+    model: &str,
+    api_meta: Option<(Option<u32>, Option<u32>)>,
+    cached_meta: Option<(Option<u32>, Option<u32>)>,
+) -> Option<ModelCapacity> {
+    let static_cap = known_model_capacity(model);
+    let (api_ctx, api_out) = api_meta.unwrap_or((None, None));
+    let (cached_ctx, cached_out) = cached_meta.unwrap_or((None, None));
+
+    let context_window = api_ctx
+        .or(cached_ctx)
+        .or_else(|| static_cap.map(|c| c.context_window));
+    let max_output_tokens = api_out
+        .or(cached_out)
+        .or_else(|| static_cap.map(|c| c.max_output_tokens));
+
+    match (context_window, max_output_tokens) {
+        (Some(ctx), Some(out)) => Some(ModelCapacity::new(ctx, out)),
+        (Some(ctx), None) => Some(ModelCapacity::new(ctx, (ctx / 8).clamp(4_096, 32_000))),
+        (None, Some(out)) => Some(ModelCapacity::new(out.saturating_mul(4).max(64_000), out)),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +474,46 @@ mod capacity_tests {
             known_model_capacity("  Claude-Opus-4  "),
             known_model_capacity("claude-opus-4")
         );
+    }
+
+    #[test]
+    fn parse_model_descriptor_reads_common_metadata_fields() {
+        let v = serde_json::json!({
+            "id": "DeepSeek-v4.1-flash",
+            "context_length": 131072,
+            "top_provider": { "max_completion_tokens": 16384 }
+        });
+        let desc = parse_model_descriptor_json(&v).unwrap();
+        assert_eq!(desc.id, "DeepSeek-v4.1-flash");
+        assert_eq!(desc.context_window, Some(131_072));
+        assert_eq!(desc.max_output_tokens, Some(16_384));
+
+        let v2 = serde_json::json!({ "id": "bare-model" });
+        let desc2 = parse_model_descriptor_json(&v2).unwrap();
+        assert_eq!(desc2.context_window, None);
+        assert_eq!(desc2.max_output_tokens, None);
+    }
+
+    #[test]
+    fn resolve_auto_capacity_prefers_api_over_cache_over_static() {
+        let from_api = resolve_auto_capacity(
+            "deepseek-chat",
+            Some((Some(128_000), Some(16_000))),
+            Some((Some(96_000), Some(12_000))),
+        )
+        .unwrap();
+        assert_eq!(from_api, ModelCapacity::new(128_000, 16_000));
+
+        let from_cache = resolve_auto_capacity(
+            "deepseek-chat",
+            None,
+            Some((Some(96_000), Some(12_000))),
+        )
+        .unwrap();
+        assert_eq!(from_cache, ModelCapacity::new(96_000, 12_000));
+
+        let from_static = resolve_auto_capacity("deepseek-chat", None, None).unwrap();
+        assert_eq!(from_static, ModelCapacity::new(64_000, 8_192));
     }
 }
 

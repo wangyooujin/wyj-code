@@ -127,11 +127,92 @@ pub(super) fn model_start_fetch_models(
         dialog.error = None;
     }
     let tx = agent_tx.clone();
+    let profile_snapshot = profile.clone();
     tokio::spawn(async move {
-        let result = wyj_api::fetch_model_ids(&provider, &base_url, &api_key)
+        let result = wyj_api::fetch_model_descriptors(&provider, &base_url, &api_key)
             .await
+            .map(|descriptors| {
+                if let Ok(cfg_dir) = wyj_config::config_dir() {
+                    let cache = wyj_api::CapabilityCache::new(&cfg_dir);
+                    for desc in &descriptors {
+                        if desc.context_window.is_some() || desc.max_output_tokens.is_some() {
+                            let identity =
+                                wyj_api::ModelCatalog::resolve(&profile_snapshot, Some(&desc.id))
+                                    .identity;
+                            let _ = cache.store_capacity_metadata(
+                                &identity,
+                                desc.context_window,
+                                desc.max_output_tokens,
+                            );
+                        }
+                    }
+                }
+                descriptors.into_iter().map(|d| d.id).collect::<Vec<_>>()
+            })
             .map_err(|e| e.to_string());
         let _ = tx.send(AgentEvent::ModelListFetched { result }).await;
+    });
+}
+
+/// 在后台自动探测选中模型的思考档位与关闭开关，并写入 CapabilityCache。
+pub(super) fn spawn_thinking_probe_if_needed(
+    cfg: &Config,
+    model: &str,
+    agent_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
+) {
+    let profile = cfg.active_profile().clone();
+    let identity = wyj_api::ModelCatalog::resolve(&profile, Some(model)).identity;
+    let Ok(cfg_dir) = wyj_config::config_dir() else {
+        return;
+    };
+    let cache = wyj_api::CapabilityCache::new(&cfg_dir);
+    if let Ok(Some(record)) = cache.load(&identity) {
+        if record.probed_effort_levels.is_some() {
+            return;
+        }
+    }
+    let provider = profile.provider.clone();
+    let base_url = if profile.base_url.trim().is_empty() {
+        match provider {
+            wyj_config::Provider::Anthropic => "https://api.anthropic.com".to_string(),
+            wyj_config::Provider::OpenAI => "https://api.openai.com/v1".to_string(),
+        }
+    } else {
+        profile.base_url.trim_end_matches('/').to_string()
+    };
+    let api_key = profile
+        .api_key_env
+        .as_deref()
+        .and_then(|name| std::env::var(name).ok())
+        .filter(|k| !k.trim().is_empty())
+        .or_else(|| profile.api_key.clone())
+        .unwrap_or_default();
+    if api_key.trim().is_empty() {
+        return;
+    }
+    let model = model.to_string();
+    let tx = agent_tx.clone();
+    tokio::spawn(async move {
+        if let Ok(res) =
+            wyj_api::probe_thinking_capabilities(&provider, &base_url, &api_key, &model).await
+        {
+            let _ = cache.store_thinking_probe(
+                &identity,
+                res.effort_levels.clone(),
+                res.can_disable_thinking,
+            );
+            let _ = tx
+                .send(AgentEvent::ThinkingProbeFinished {
+                    model,
+                    effort_levels: res
+                        .effort_levels
+                        .into_iter()
+                        .map(|l| l.as_str().to_string())
+                        .collect(),
+                    can_disable: res.can_disable_thinking,
+                })
+                .await;
+        }
     });
 }
 
@@ -166,6 +247,27 @@ pub(super) fn apply_session_model(
     // 只改当前模式实际读的那个字段（见 `Config::model_field_for_mode`）。
     candidate.set_model_for_mode(&state.mode, &model);
 
+    // 自动应用当前模型的最佳运行时配置（同时覆盖 Anthropic / OpenAI 两种协议）：
+    // 上下文长度、Max Tokens、每轮工具数上限、思考预算、交错思考、推荐思考强度。
+    let cache = wyj_config::config_dir()
+        .ok()
+        .map(|dir| wyj_api::CapabilityCache::new(&dir));
+    let auto_cfg =
+        wyj_api::resolve_auto_model_config(candidate.active_profile(), &model, cache.as_ref());
+    {
+        let active = candidate.active_profile_mut();
+        if let Some(ctx) = auto_cfg.context_window {
+            active.context_window = ctx;
+        }
+        if let Some(max_out) = auto_cfg.max_output_tokens {
+            active.max_tokens = max_out;
+        }
+        active.max_tools_per_turn = Some(auto_cfg.max_tools_per_turn);
+        active.thinking_budget = auto_cfg.thinking_budget;
+        active.interleaved_thinking = auto_cfg.interleaved_thinking;
+        active.reasoning_effort = auto_cfg.recommended_effort.clone();
+    }
+
     let new_agent = match rebuild_fn(&candidate, &model) {
         Ok(agent) => agent,
         Err(e) => {
@@ -186,6 +288,8 @@ pub(super) fn apply_session_model(
     state.session_model_override = Some(model.clone());
     state.model_name = model.clone();
     state.context_window = candidate.active_profile().context_window;
+    // 方案 A：切换模型后后台静默探测思考档位（命中 7 天缓存时直接跳过）。
+    spawn_thinking_probe_if_needed(&candidate, &model, agent_tx);
     state.messages.push(ChatMessage::assistant(wyj_i18n::tr_fmt(
         "model.switched",
         &[("name", &model)],
