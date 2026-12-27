@@ -41,7 +41,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 # JSON Schema
-schemars = { version = "0.8", features = ["derive"] }
 jsonschema = { version = "0.18.3", default-features = false }
 # 错误处理
 anyhow = "1"
@@ -78,8 +77,6 @@ chrono = { version = "0.4", features = ["serde"] }
 pin-project-lite = "0.2"
 # WebFetch HTML 解析
 scraper = "0.21"
-# 编码检测
-encoding_rs = "0.8"
 # 正则（Grep 工具）
 regex = "1"
 # Grep 纯 Rust 兜底：从正则抽字面量做 memchr/memmem 预筛

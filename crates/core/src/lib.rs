@@ -12,6 +12,7 @@ pub mod code_index;
 pub mod compact;
 pub mod context_edit;
 pub mod disk_usage;
+pub mod dsml;
 pub mod evolution;
 pub mod frontmatter;
 pub mod history;

@@ -2850,7 +2850,10 @@ impl Agent {
                                     // 只要落在 thinking 家族就整体降级：只撤 budget 却留着
                                     // effort/switch，重试仍会 400，而 400 只会再来一次。
                                     let lower = parameter.to_ascii_lowercase();
-                                    lower.contains("thinking") || lower.contains("reasoning")
+                                    lower.contains("thinking")
+                                        || lower.contains("reasoning")
+                                        || lower.contains("output_config")
+                                        || lower.contains("effort")
                                 });
                             if !parameter_degraded && safe_parameter.is_some() {
                                 let parameter = safe_parameter.unwrap_or("thinking");
@@ -2919,6 +2922,7 @@ impl Agent {
                     // (input, output, cache_read, cache_write, reasoning)
                     let mut attempt_usage: Option<(u32, u32, u32, u32, u32)> = None;
                     let mut stream_err: Option<anyhow::Error> = None;
+                    let mut dsml_filter = crate::dsml::DsmlStreamFilter::new();
 
                     while let Some(event) = stream.next().await {
                         let event = match event {
@@ -2939,10 +2943,13 @@ impl Agent {
                                 if ttft_ms.is_none() {
                                     ttft_ms = Some(attempt_started.elapsed().as_millis() as u64);
                                 }
-                                on_text(&delta);
-                                self.emit_session_event(crate::SessionEvent::TextDelta {
-                                    text: delta.clone(),
-                                });
+                                let visible = dsml_filter.push(&delta);
+                                if !visible.is_empty() {
+                                    on_text(&visible);
+                                    self.emit_session_event(crate::SessionEvent::TextDelta {
+                                        text: visible,
+                                    });
+                                }
                                 match blocks.last_mut() {
                                     Some(StreamedBlock::Text(t)) => t.push_str(&delta),
                                     _ => blocks.push(StreamedBlock::Text(delta)),
@@ -3141,6 +3148,75 @@ impl Agent {
                                     tool_schema_tokens: session.tool_schema_tokens as u64,
                                     tool_schema_tokens_saved: session.tool_schema_tokens_saved
                                         as u64,
+                                });
+                            }
+                            let has_structured_tool_calls = blocks
+                                .iter()
+                                .any(|b| matches!(b, StreamedBlock::ToolUse { .. }));
+                            let mut recovered_dsml = 0usize;
+                            let mut trailing_clean_text = String::new();
+                            if !has_structured_tool_calls {
+                                let mut expanded = Vec::with_capacity(blocks.len());
+                                let mut call_seq = 0usize;
+                                for block in blocks {
+                                    match block {
+                                        StreamedBlock::Text(text) => {
+                                            if let Some(segments) =
+                                                crate::dsml::parse_dsml_text(&text)
+                                            {
+                                                for seg in segments {
+                                                    match seg {
+                                                        crate::dsml::DsmlTextSegment::Text(t) => {
+                                                            if call_seq > 0 {
+                                                                if !trailing_clean_text.is_empty() {
+                                                                    trailing_clean_text.push('\n');
+                                                                }
+                                                                trailing_clean_text.push_str(&t);
+                                                            }
+                                                            expanded.push(StreamedBlock::Text(t));
+                                                        }
+                                                        crate::dsml::DsmlTextSegment::Call(
+                                                            call,
+                                                        ) => {
+                                                            call_seq += 1;
+                                                            expanded.push(StreamedBlock::ToolUse {
+                                                                id: format!("dsml_call_{call_seq}"),
+                                                                name: call.name,
+                                                                json: call.arguments_json,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                expanded.push(StreamedBlock::Text(text));
+                                            }
+                                        }
+                                        other => expanded.push(other),
+                                    }
+                                }
+                                blocks = expanded;
+                                if call_seq > 0 {
+                                    recovered_dsml = call_seq;
+                                    stop_reason = StopReason::ToolUse;
+                                }
+                            }
+                            let held_text = dsml_filter.finish();
+                            if recovered_dsml > 0 {
+                                tracing::warn!(
+                                    count = recovered_dsml,
+                                    model = %route.model,
+                                    "检测到正文泄漏 DSML 工具调用，已恢复为结构化 tool_use"
+                                );
+                                if !trailing_clean_text.is_empty() {
+                                    on_text(&trailing_clean_text);
+                                    self.emit_session_event(crate::SessionEvent::TextDelta {
+                                        text: trailing_clean_text,
+                                    });
+                                }
+                            } else if !held_text.is_empty() {
+                                on_text(&held_text);
+                                self.emit_session_event(crate::SessionEvent::TextDelta {
+                                    text: held_text,
                                 });
                             }
                             break Ok((blocks, stop_reason));

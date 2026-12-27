@@ -177,12 +177,42 @@ impl ProviderError {
             _ if lower.contains("unsupported") && lower.contains("parameter") => {
                 ProviderErrorKind::UnsupportedParameter
             }
+            _ if status.is_client_error()
+                && (lower.contains("extra inputs are not permitted")
+                    || lower.contains("unknown field")
+                    || lower.contains("unrecognized request argument")
+                    || lower.contains("unexpected field")
+                    || lower.contains("invalid parameter")
+                    || lower.contains("not supported"))
+                && (lower.contains("output_config")
+                    || lower.contains("reasoning_effort")
+                    || lower.contains("thinking")
+                    || lower.contains("effort")) =>
+            {
+                ProviderErrorKind::UnsupportedParameter
+            }
             _ if lower.contains("tool") && lower.contains("schema") => {
                 ProviderErrorKind::InvalidToolSchema
             }
             _ if status.is_client_error() => ProviderErrorKind::InvalidRequest,
             _ => ProviderErrorKind::Unknown,
         };
+        let parameter = parameter.or_else(|| {
+            if kind == ProviderErrorKind::UnsupportedParameter {
+                for candidate in [
+                    "output_config",
+                    "reasoning_effort",
+                    "thinking_budget",
+                    "thinking",
+                    "effort",
+                ] {
+                    if lower.contains(candidate) {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+            None
+        });
         let request_id = ["x-request-id", "request-id", "cf-ray"]
             .iter()
             .find_map(|name| headers.get(*name))
@@ -394,6 +424,26 @@ mod tests {
             r#"{"error":{"message":"messages must alternate user and assistant"}}"#,
         );
         assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+    }
+
+    #[test]
+    fn proxy_rejected_output_config_or_effort_is_classified_as_unsupported_parameter() {
+        let headers = reqwest::header::HeaderMap::new();
+        let anthropic_err = ProviderError::from_http(
+            reqwest::StatusCode::BAD_REQUEST,
+            &headers,
+            r#"{"error":{"type":"invalid_request_error","message":"output_config: Extra inputs are not permitted"}}"#,
+        );
+        assert_eq!(anthropic_err.kind, ProviderErrorKind::UnsupportedParameter);
+        assert_eq!(anthropic_err.parameter.as_deref(), Some("output_config"));
+
+        let openai_err = ProviderError::from_http(
+            reqwest::StatusCode::BAD_REQUEST,
+            &headers,
+            r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#,
+        );
+        assert_eq!(openai_err.kind, ProviderErrorKind::UnsupportedParameter);
+        assert_eq!(openai_err.parameter.as_deref(), Some("reasoning_effort"));
     }
 
     #[test]

@@ -175,10 +175,13 @@ impl ThinkingSpec {
             (WireProtocol::OpenAiChatCompletions, "ollama", m) => Self::ollama(m),
             (WireProtocol::OpenAiChatCompletions, "vllm", m) => Self::vllm(m),
 
-            // ── OpenAI Responses / QwenNative / Gemini / 其它 vendor ──
-            // 默认走 generic，不主动发 thinking；用户 profile 显式开启时由 adapter
-            // 透传为 thinking.type=enabled（部分 Anthropic Responses 端点认得）。
-            _ => Self::generic_openai(),
+            // ── OpenAI 协议 + 未知/自定义代理 ──
+            // 第三方 OpenAI 兼容代理（如本地 magpie / OneAPI / OpenRouter）默认归入
+            // generic_openai：支持标准 `reasoning_effort` 档位，但不猜测厂商私有字段。
+            (WireProtocol::OpenAiChatCompletions, _, _) => Self::generic_openai(),
+
+            // ── OpenAI Responses / QwenNative / Gemini 等未接入 thinking 的协议 ──
+            _ => Self::disabled(),
         }
     }
 
@@ -223,14 +226,21 @@ impl ThinkingSpec {
     }
 
     pub const fn anthropic_compatible() -> Self {
-        // 第三方 Anthropic 兼容端点：默认不发 interleaved-thinking beta，
-        // 但仍发 thinking 字段。budget_tokens 是 Anthropic 协议原生字段。
+        // 第三方 Anthropic 兼容端点（含本地代理如 magpie）：
+        // 默认不发 interleaved-thinking beta，同时支持原生 budget_tokens 与
+        // `output_config.effort`（low/medium/high/max）；若下游代理不认，
+        // agent 层会捕获 400 并自动降级重试。
         Self {
             control: ThinkingControl::BudgetOnly,
             user_can_disable: true,
             budget_tokens_supported: true,
-            effort_levels: &[],
-            budget_and_effort_coexist: false,
+            effort_levels: &[
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            budget_and_effort_coexist: true,
             response_fields: ThinkingResponseFields {
                 reasoning_content: false,
                 reasoning_details: false,
@@ -534,7 +544,7 @@ impl ThinkingSpec {
                 ignore_disabled_when_forced: false,
             }
         } else {
-            Self::generic_openai()
+            Self::disabled()
         }
     }
 
@@ -554,11 +564,36 @@ impl ThinkingSpec {
                 ignore_disabled_when_forced: false,
             }
         } else {
-            Self::generic_openai()
+            Self::disabled()
         }
     }
 
     const fn generic_openai() -> Self {
+        // 未知 / 自定义 OpenAI Chat Completions 代理（如本地 magpie / OneAPI）：
+        // 只支持 OpenAI 标准顶层 `reasoning_effort`（low/medium/high/max），
+        // 不猜测厂商私有字段（thinking / enable_thinking），也不回传
+        // reasoning_content（避免部分代理 400）。
+        Self {
+            control: ThinkingControl::EffortOnly,
+            user_can_disable: true,
+            budget_tokens_supported: false,
+            effort_levels: &[
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            budget_and_effort_coexist: false,
+            response_fields: ThinkingResponseFields {
+                reasoning_content: true,
+                reasoning_details: false,
+                echo_back_in_messages: false,
+            },
+            ignore_disabled_when_forced: false,
+        }
+    }
+
+    const fn disabled() -> Self {
         Self {
             control: ThinkingControl::Disabled,
             user_can_disable: true,
@@ -886,13 +921,14 @@ impl ThinkingAdapter for AnthropicCompatibleAdapter {
 
     fn apply_anthropic(
         &self,
-        _identity: &ModelIdentity,
+        identity: &ModelIdentity,
         opts: &RequestOptions,
     ) -> AnthropicThinkingPatch {
-        // 第三方 Anthropic 兼容端点但 vendor 不是 MiniMax：沿用 Anthropic 原生
-        // 形态。GLM / Moonshot 的 `/anthropic` 路径确实认 `enabled` +
-        // `budget_tokens`；未知的兼容端点按最保守的可接受形态发。
-        // 开关判据与 `AnthropicNativeAdapter` 完全一致（那边就是本 adapter 的原型）。
+        // 第三方 Anthropic 兼容端点（含本地代理如 magpie）：
+        // 1. budget_tokens 沿用 Anthropic 原生 `{type:"enabled", budget_tokens}`；
+        // 2. reasoning_effort 映射为标准 `output_config.effort`；
+        // 3. 显式 `thinking_switch=disabled`（如 `/effort off`）且未配 budget 时，
+        //    下发 `thinking: {"type": "disabled"}` 真正关闭思考。
         let budget = opts.thinking_budget.filter(|b| *b > 0);
         let mut patch = AnthropicThinkingPatch {
             thinking: budget.map(|b| json!({"type": "enabled", "budget_tokens": b})),
@@ -900,8 +936,26 @@ impl ThinkingAdapter for AnthropicCompatibleAdapter {
             output_config: None,
             ignored: Vec::new(),
         };
-        if explicit_switch(opts).is_some() && switch_says_off(opts) != budget.is_none() {
-            patch.ignored.push("thinking_switch");
+        if let Some(raw) = opts.reasoning_effort.as_deref() {
+            match normalize_effort(identity, raw) {
+                Some(level) => patch.output_config = Some(json!({ "effort": level })),
+                None => patch.ignored.push("reasoning_effort"),
+            }
+        }
+        match explicit_switch(opts).as_deref() {
+            None => {}
+            Some(switch) if switch_is_off(switch) => {
+                if budget.is_some() {
+                    patch.ignored.push("thinking_switch");
+                } else {
+                    patch.thinking = Some(json!({"type": "disabled"}));
+                }
+            }
+            Some(_) => {
+                if budget.is_none() {
+                    patch.ignored.push("thinking_switch");
+                }
+            }
         }
         patch
     }
@@ -1456,16 +1510,22 @@ impl ThinkingAdapter for VllmOpenAiAdapter {
     }
 }
 
-/// Generic OpenAI：不主动发 thinking；即使用户 profile 配置了 budget/effort，
-/// 也不主动猜测未知 vendor 支持什么字段——保持请求体不变。
-/// 阶段 7 字段名版本探测启用后，会先发探测请求再决定是否回填 thinking。
+/// Generic OpenAI：面向未知/自定义 OpenAI Chat Completions 代理（如本地 magpie）。
+/// 仅在用户显式配置了有效档位时写入 OpenAI 标准顶层 `reasoning_effort`；
+/// 不主动猜测厂商私有字段（`thinking` / `enable_thinking` / `reasoning_split`）。
+/// 若下游代理不认 `reasoning_effort` 返回 400，agent 层会自动降级重试。
 struct GenericOpenAiAdapter;
 
 impl ThinkingAdapter for GenericOpenAiAdapter {
-    fn apply_openai(&self, _body: &mut Map<String, Value>, _opts: &RequestOptions) {
-        // 故意空：generic 兜底不应假设未知 vendor 支持 thinking。
-        // 已有 RequestPlan.from_capabilities 在 capabilities.thinking == Unsupported
-        // 时把 reasoning 设成 Disabled 并写 dropped_parameter（用户可见）。
+    fn apply_openai(&self, body: &mut Map<String, Value>, opts: &RequestOptions) {
+        // 档位已在 `apply_thinking_to_openai_body` 里由 `normalize_effort` 收敛过。
+        if let Some(effort) = opts.reasoning_effort.as_deref() {
+            body.insert(
+                "reasoning_effort".to_string(),
+                Value::String(effort.to_string()),
+            );
+        }
+        // 显式关闭（`/effort off`）或未指定档位时不写任何厂商私有字段。
     }
 
     fn emit_interleaved_beta(&self, _is_official: bool) -> bool {
@@ -2092,10 +2152,21 @@ mod tests {
     }
 
     #[test]
-    fn unknown_vendor_openai_falls_back_to_generic_disabled() {
+    fn unknown_vendor_openai_falls_back_to_generic_effort_only() {
         let spec =
             ThinkingSpec::for_vendor("unknown", &WireProtocol::OpenAiChatCompletions, "mystery");
-        assert_eq!(spec.control, ThinkingControl::Disabled);
+        assert_eq!(spec.control, ThinkingControl::EffortOnly);
+        assert!(spec.user_can_disable);
+        assert!(!spec.budget_tokens_supported);
+        assert_eq!(
+            spec.effort_levels,
+            &[
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ]
+        );
     }
 
     #[test]
@@ -2251,20 +2322,97 @@ mod tests {
     }
 
     #[test]
-    fn generic_openai_does_not_invent_thinking_field() {
-        // Generic 兜底不应自作主张塞 thinking.type=enabled；catalog 阶段
-        // 已经把 unknown vendor 的 capabilities.thinking 标成 Unsupported，
-        // RequestPlan.from_capabilities 会把 reasoning 设成 Disabled 并写
-        // dropped_parameter（用户可见）。这里验证 adapter 真的不动 body。
-        let id = identity("custom", WireProtocol::OpenAiChatCompletions, "mystery");
+    fn generic_openai_emits_standard_effort_without_inventing_thinking_field() {
+        // Generic 兜底只发 OpenAI 标准 `reasoning_effort`，不自作主张塞厂商私有
+        // `thinking` / `enable_thinking` 字段。
+        let id = identity(
+            "custom",
+            WireProtocol::OpenAiChatCompletions,
+            "workbuddy/deepseek-v4.1-flash",
+        );
         let mut body = Map::new();
         let opts = RequestOptions {
             max_tokens: 1024,
-            reasoning_effort: Some("low".to_string()),
+            reasoning_effort: Some("high".to_string()),
             ..Default::default()
         };
         apply_thinking_to_openai_body(&id, &mut body, &opts);
-        assert!(body.is_empty());
+        assert_eq!(body.get("reasoning_effort"), Some(&json!("high")));
+        assert!(body.get("thinking").is_none(), "不应猜测厂商私有 thinking 字段: {body:?}");
+        assert!(body.get("enable_thinking").is_none());
+
+        // `/effort off` 时不写任何字段。
+        let mut off_body = Map::new();
+        let off_opts = RequestOptions {
+            max_tokens: 1024,
+            thinking_switch: Some("disabled".to_string()),
+            ..Default::default()
+        };
+        apply_thinking_to_openai_body(&id, &mut off_body, &off_opts);
+        assert!(off_body.is_empty(), "{off_body:?}");
+    }
+
+    #[test]
+    fn custom_proxy_supports_effort_on_both_anthropic_and_openai_profiles() {
+        // 本地代理（如 magpie http://127.0.0.1:3425）+ workbuddy/deepseek-v4.1-flash：
+        // Anthropic 与 OpenAI 两种接入都要真实可用。
+        for provider in [wyj_config::Provider::Anthropic, wyj_config::Provider::OpenAI] {
+            let profile = wyj_config::Profile {
+                name: "magpie".to_string(),
+                provider,
+                base_url: "http://127.0.0.1:3425".to_string(),
+                model: "workbuddy/deepseek-v4.1-flash".to_string(),
+                reasoning_effort: Some("high".to_string()),
+                ..Default::default()
+            };
+            let res = crate::ModelCatalog::resolve(&profile, None);
+            let levels = supported_effort_levels(&res.identity);
+            assert_eq!(
+                levels,
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Max,
+                ],
+                "provider={provider:?} 应支持四档 effort"
+            );
+            assert!(can_disable_thinking(&res.identity));
+
+            let plan = crate::request_plan::RequestPlan::from_profile(&profile, None);
+            assert_eq!(
+                plan.reasoning,
+                crate::request_plan::ReasoningRequest::Effort("high".to_string()),
+                "provider={provider:?} 的 effort 不应被 catalog 丢弃: {:?}",
+                plan.dropped_parameters
+            );
+            assert!(plan.dropped_parameters.is_empty());
+
+            let opts = RequestOptions::from_request_plan(&plan);
+            match provider {
+                wyj_config::Provider::Anthropic => {
+                    let patch = apply_anthropic_thinking(&res.identity, &opts);
+                    assert_eq!(patch.output_config, Some(json!({ "effort": "high" })));
+                    assert!(patch.ignored.is_empty());
+
+                    let off = apply_anthropic_thinking(
+                        &res.identity,
+                        &RequestOptions {
+                            thinking_switch: Some("disabled".to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(off.thinking, Some(json!({ "type": "disabled" })));
+                    assert!(off.ignored.is_empty());
+                }
+                wyj_config::Provider::OpenAI => {
+                    let mut body = Map::new();
+                    apply_thinking_to_openai_body(&res.identity, &mut body, &opts);
+                    assert_eq!(body.get("reasoning_effort"), Some(&json!("high")));
+                    assert!(body.get("thinking").is_none());
+                }
+            }
+        }
     }
 
     // ── MiniMax `/anthropic` 端点的 thinking 形态 ──
