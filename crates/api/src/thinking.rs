@@ -2359,7 +2359,7 @@ mod tests {
         for provider in [wyj_config::Provider::Anthropic, wyj_config::Provider::OpenAI] {
             let profile = wyj_config::Profile {
                 name: "magpie".to_string(),
-                provider,
+                provider: provider.clone(),
                 base_url: "http://127.0.0.1:3425".to_string(),
                 model: "workbuddy/deepseek-v4.1-flash".to_string(),
                 reasoning_effort: Some("high".to_string()),

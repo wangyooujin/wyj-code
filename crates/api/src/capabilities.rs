@@ -172,6 +172,22 @@ impl ModelCapabilities {
         }
     }
 
+    /// 是否是未经过完整能力探测、由 `conservative()` 生成的占位记录
+    /// （例如 `store_thinking_probe` / `store_capacity_metadata` / `record_rejection`
+    /// 在无既有缓存时写入的 stub）。这类记录不得覆盖目录基础能力。
+    pub fn is_conservative_stub(&self) -> bool {
+        self.tool_calling.source == CapabilitySource::ConservativeFallback
+            && self.vision.source == CapabilitySource::ConservativeFallback
+            && self.thinking.source == CapabilitySource::ConservativeFallback
+            && self.prompt_cache.source == CapabilitySource::ConservativeFallback
+            && self.stream_usage.source == CapabilitySource::ConservativeFallback
+            && self.parallel_tool_calls.source == CapabilitySource::ConservativeFallback
+            && self.tool_choice.source == CapabilitySource::ConservativeFallback
+            && self.strict_tool_schema.source == CapabilitySource::ConservativeFallback
+            && self.tool_result_images.source == CapabilitySource::ConservativeFallback
+            && self.structured_output.source == CapabilitySource::ConservativeFallback
+    }
+
     /// 这个端点是否会**自动**复用请求前缀（不需要客户端发 `cache_control`）。
     ///
     /// 与 [`PromptCacheMode::ExplicitBreakpoints`] 是两件事：后者要客户端在每个

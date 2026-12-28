@@ -369,6 +369,9 @@ fn apply_probed_capabilities(
     let Ok(Some(record)) = cache.load(identity) else {
         return false;
     };
+    if record.capabilities.is_conservative_stub() {
+        return false;
+    }
     let probed = record.capabilities;
     let parallel = probed.parallel_tool_calls.value;
     *caps = probed;
@@ -1177,6 +1180,20 @@ mod parallel_policy_tests {
         assert_eq!(cfg_m.thinking_budget, None);
         assert!(!cfg_m.interleaved_thinking);
         assert_eq!(cfg_m.recommended_effort.as_deref(), Some("high"));
+
+        // 回归：`store_thinking_probe` 写入的 conservative stub 不得把
+        // `tool_calling` 或 `vision` 覆盖为 false（否则请求会变成 `Attached tools: (none)`）。
+        let resolved_m = ModelCatalog::resolve_with_cache(
+            &minimax_profile,
+            Some("DeepSeek-v4.1-flash"),
+            Some(&cache),
+        );
+        assert!(resolved_m.capabilities.tool_calling.value);
+        assert_eq!(resolved_m.capabilities.vision.value, minimax_profile.vision);
+        assert_eq!(
+            resolved_m.verification_status,
+            VerificationStatus::StaticOnly
+        );
 
         // 3. 官方 OpenAI 端点：无 budget、无交错思考、并发工具、effort
         let openai_official = Profile {
