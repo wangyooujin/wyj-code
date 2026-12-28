@@ -178,7 +178,7 @@ jobs:
   build-macos:
     name: Build (macOS x86_64 + aarch64)
     needs: test
-    runs-on: macos-26
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
