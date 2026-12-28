@@ -90,12 +90,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            os: macos-15
-            use_cross: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            use_cross: false
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             use_cross: true
@@ -177,9 +171,57 @@ jobs:
             *.zip.sha256
           if-no-files-found: error
 
+  # GitHub 托管 macOS runner 经常排队，两个 macOS 任务并行申请时可能有一个
+  # 排满 15 分钟仍拿不到机器被取消（runner_name 为空、0 steps），连带 Publish
+  # Release 跳过。这里合并到同一个 macOS job 顺序构建两个 target，只需要排队
+  # 一次，也不受并发 macOS runner 配额影响。
+  build-macos:
+    name: Build (macOS x86_64 + aarch64)
+    needs: test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-darwin-both
+
+      - name: Build & package (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --release --locked --target "$target" --bin "${BINARY_NAME}"
+            STAGE="${BINARY_NAME}-${VERSION}-${target}"
+            mkdir "$STAGE"
+            cp "target/${target}/release/${BINARY_NAME}" "$STAGE/"
+            cp README.md "$STAGE/" 2>/dev/null || true
+            cp install.sh "$STAGE/"
+            chmod +x "$STAGE/install.sh"
+            tar czf "${STAGE}.tar.gz" "$STAGE"
+            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+          if-no-files-found: error
+
   release:
     name: Publish Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
