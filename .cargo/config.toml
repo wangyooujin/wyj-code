@@ -1,0 +1,6 @@
+# Windows 官方构建使用 MSVC 工具链，rustc 默认动态链接 CRT（/MD），
+# 会在没装 Visual C++ Redistributable 的干净 Windows 上报
+# "找不到 VCRUNTIME140.dll"。这里静态链接 CRT（/MT），让压缩包解压后
+# 直接能运行，不依赖系统预装 VC++ 运行库。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
