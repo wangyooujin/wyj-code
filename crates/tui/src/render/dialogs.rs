@@ -763,7 +763,9 @@ pub(super) fn draw_session_picker(f: &mut Frame, picker: &SessionPickerState, ar
     f.render_widget(block, dialog_area);
 
     let w = inner.width as usize;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = wyj_config::home_dir_or_default()
+        .to_string_lossy()
+        .into_owned();
     let new_session_label = wyj_i18n::tr("dialog.new_session_label");
     // 前缀两列：选中 `▶ `，未选中 `  `，正文贴齐边框内侧。
     const PREFIX_W: usize = 2;
@@ -852,7 +854,9 @@ pub(super) fn draw_session_picker(f: &mut Frame, picker: &SessionPickerState, ar
 
 /// 把 `$HOME` 开头的路径缩短为 `~/...`（与状态栏同款）
 pub(super) fn shorten_home_path(full: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = wyj_config::home_dir_or_default()
+        .to_string_lossy()
+        .into_owned();
     if !home.is_empty() && full.starts_with(&home) {
         format!("~{}", &full[home.len()..])
     } else {

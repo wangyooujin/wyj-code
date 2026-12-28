@@ -58,6 +58,16 @@ irm https://wangyooujin.github.io/wyj-code/install.ps1 | iex
 （`~/.local/bin/wyj-code` 或 `%USERPROFILE%\.wyj-code\bin\`），**无需 sudo / 管理员权限**。
 之后用 `wyj-code update` 升级。
 
+Windows 下如果报 `无法连接到远程服务器`（GitHub 直连不通），先在当前 PowerShell
+设置代理或镜像，再执行同一条命令：
+
+```powershell
+$env:HTTPS_PROXY = "http://127.0.0.1:7890"      # 走本地代理
+# 或：$env:WYJ_CODE_MIRROR = "https://ghfast.top/"  # 走 GitHub 镜像前缀
+# 或：$env:WYJ_CODE_VERSION = "0.3.46"             # 镜像无法解析 latest 时指定版本
+irm https://wangyooujin.github.io/wyj-code/install.ps1 | iex
+```
+
 不想执行远程脚本？到 [Releases](https://github.com/wangyooujin/wyj-code/releases) 下载对应平台压缩包，
 解压后运行包内 `install.sh` / `install.bat`。也可以从源码装：
 

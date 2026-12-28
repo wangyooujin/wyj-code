@@ -146,10 +146,8 @@ impl BashSessionManager {
     }
 
     fn spawn_prepared(&self, command: &str, cwd: &std::path::Path) -> anyhow::Result<String> {
-        let mut cmd = tokio::process::Command::new("/bin/bash");
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(cwd)
+        let mut cmd = crate::shell::tokio_command(command);
+        cmd.current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -314,15 +312,24 @@ pub(crate) fn signal_group(pgid: u32, sig: &str) {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn signal_group(pgid: u32, sig: &str) {
+#[cfg(windows)]
+pub(crate) fn signal_group(pgid: u32, _sig: &str) {
     if pgid == 0 {
         return;
     }
-    let _ = std::process::Command::new("kill")
-        .arg(format!("-{sig}"))
-        .arg(format!("-{pgid}"))
+    // Windows 没有 POSIX 进程组信号：taskkill /T 结束整个进程树，/F 强制终止
+    // 控制台子进程（不带 /F 时对无窗口/控制台进程不会真正结束）。
+    let pid = pgid.to_string();
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", pid.as_str(), "/T", "/F"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn signal_group(pgid: u32, _sig: &str) {
+    let _ = pgid;
 }
 
 #[cfg(test)]

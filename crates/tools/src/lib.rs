@@ -27,6 +27,7 @@ mod progress;
 mod read;
 pub mod registry;
 pub mod search;
+pub mod shell;
 pub mod spill;
 pub mod sub_agent;
 pub mod textutil;

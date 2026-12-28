@@ -5494,9 +5494,7 @@ async fn tui_main(
     hub.set_event_cb(move |ev| {
         let _ = sub_tx.send(ev);
     });
-    let home_dir = std::env::var("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
+    let home_dir = wyj_config::home_dir_or_default();
     let disabled_skills = wyj_store::disabled_skill_names(&cwd);
     let mut plugin_skill_sources = wyj_store::plugin_install::enabled_plugin_skill_paths(&cwd);
     if let Some(local) = &local_plugin {
@@ -9642,9 +9640,7 @@ async fn tui_main(
                                 tokio::spawn(async move {
                                     let elapsed;
                                     let (output, exit_code) =
-                                        match tokio::process::Command::new("/bin/bash")
-                                            .arg("-c")
-                                            .arg(&cmd_str)
+                                        match wyj_tools::shell::tokio_command(&cmd_str)
                                             .current_dir(&inline_cwd)
                                             .stdin(std::process::Stdio::null())
                                             .stdout(std::process::Stdio::piped())
@@ -9725,9 +9721,7 @@ async fn tui_main(
                                 current_plugin_skill_sources.extend(local.skill_paths.clone());
                             }
                             cmd_registry = standard_registry_with_skills(
-                                &std::env::var("HOME")
-                                    .map(std::path::PathBuf::from)
-                                    .unwrap_or_default(),
+                                &wyj_config::home_dir_or_default(),
                                 &cwd,
                                 &disabled_skills,
                                 &current_plugin_skill_sources,
@@ -9857,9 +9851,7 @@ async fn tui_main(
                                 compact_count,
                                 compact_generation,
                                 context_edit,
-                                home_dir: std::env::var("HOME")
-                                    .map(std::path::PathBuf::from)
-                                    .unwrap_or_default(),
+                                home_dir: wyj_config::home_dir_or_default(),
                                 sub_input_tokens: sub_usage.input,
                                 sub_output_tokens: sub_usage.output,
                                 sub_cache_read_tokens: sub_usage.cache_read,

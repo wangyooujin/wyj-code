@@ -2546,9 +2546,7 @@ async fn main() -> Result<()> {
     let fallback_routes = build_fallback_routes(&cfg, routing_role, &cfg.active_profile().name);
     let enable_lazy_tool_schemas = model_capabilities.tool_calling.value;
     // skill 的全局根目录，取法与 repl() 里的 `repl_home` 保持一致
-    let skill_home = std::env::var("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
+    let skill_home = wyj_config::home_dir_or_default();
     let skill_entries = collect_skill_entries(&skill_home, &cwd, local_plugin.as_ref());
     let mut agent = Agent::new(provider_arc.clone())
         .with_system(wyj_core::prompts::main_system_prompt(&env_info))
@@ -4147,9 +4145,7 @@ async fn repl(
     }
     let stdin = io::stdin();
     let mut turns = 0usize;
-    let repl_home = std::env::var("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
+    let repl_home = wyj_config::home_dir_or_default();
     let mut plugin_agent_paths: Vec<std::path::PathBuf>;
     let mut effective_mcp_count: usize;
     let mut cmd_registry: Arc<CommandRegistry>;
@@ -4201,10 +4197,8 @@ async fn repl(
         // ── ! Bash 内联执行 ──────────────────────────────────────────────────
         if let Some(cmd_str) = trimmed.strip_prefix('!') {
             let cmd_str = cmd_str.trim();
-            let mut command = std::process::Command::new("/bin/bash");
+            let mut command = wyj_tools::shell::std_command(cmd_str);
             command
-                .arg("-c")
-                .arg(cmd_str)
                 .current_dir(&cwd)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
@@ -4228,9 +4222,7 @@ async fn repl(
             continue;
         }
 
-        let home_dir = std::env::var("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
+        let home_dir = wyj_config::home_dir_or_default();
         // Resource mutations are observed here, immediately before command
         // dispatch.  This is the safe boundary between two Agent turns.
         refresh_mcp_runtime(

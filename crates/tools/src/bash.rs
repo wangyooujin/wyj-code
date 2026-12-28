@@ -61,14 +61,14 @@ pub struct BashTool;
 /// 被 init 收养继续跑——ESC 掉一条 `cargo test` 之后机器仍被占满，用户看到的
 /// 「已中断」与真实状态不符。
 struct ProcessGroupGuard {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pgid: u32,
 }
 
 impl ProcessGroupGuard {
     fn new(pgid: u32) -> Self {
         Self {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             pgid,
         }
     }
@@ -81,7 +81,7 @@ impl ProcessGroupGuard {
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         crate::bash_session::signal_group(self.pgid, "KILL");
     }
 }
@@ -313,10 +313,8 @@ impl BashTool {
         }
 
         let timeout = inp.timeout.unwrap_or(TIMEOUT_SECS);
-        let mut command = tokio::process::Command::new("/bin/bash");
+        let mut command = crate::shell::tokio_command(&inp.command);
         command
-            .arg("-c")
-            .arg(&inp.command)
             .current_dir(ctx.cwd())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

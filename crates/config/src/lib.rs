@@ -2274,6 +2274,14 @@ pub fn home_dir() -> Result<PathBuf> {
     Ok(user_dirs.home_dir().to_path_buf())
 }
 
+/// `home_dir()` 的 infallible 版本，取不到时返回空路径。
+///
+/// 不要用 `std::env::var("HOME")`：Windows 默认只有 `USERPROFILE`，没有 `HOME`，
+/// 直接读 `HOME` 会得到空路径，导致全局 skills / 命令注册表 / 路径缩短全部失效。
+pub fn home_dir_or_default() -> PathBuf {
+    home_dir().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod project_path_tests {
     use super::*;

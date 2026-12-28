@@ -1,0 +1,4 @@
+# Windows 批处理必须用 CRLF，否则 cmd.exe 在部分多行块/标签场景会解析异常。
+# 仓库里保存为 LF，检出时由 Git 转成 CRLF；同时避免 Windows runner 打包时
+# install.bat 的换行随本地 core.autocrlf 设置漂移。
+*.bat text eol=crlf

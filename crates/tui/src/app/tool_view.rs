@@ -61,7 +61,9 @@ pub(crate) fn tool_display_name(name: &str) -> String {
 
 /// 从工具输入 JSON 中提取用于展示的参数字符串（如文件路径或命令）
 pub(super) fn tool_display_arg(name: &str, input: &serde_json::Value) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = wyj_config::home_dir_or_default()
+        .to_string_lossy()
+        .into_owned();
     let shorten = |s: &str| -> String {
         if !home.is_empty() && s.starts_with(&home) {
             format!("~{}", &s[home.len()..])

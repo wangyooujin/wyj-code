@@ -120,18 +120,9 @@ fn home_dir_display() -> String {
 }
 
 fn today_local() -> String {
-    // 避免引入 chrono：用 date 命令拿本地日期，失败则退回 epoch 天数换算的 UTC 日期
-    if let Ok(out) = std::process::Command::new("date").arg("+%Y-%m-%d").output() {
-        if out.status.success() {
-            if let Ok(s) = String::from_utf8(out.stdout) {
-                let s = s.trim().to_string();
-                if !s.is_empty() {
-                    return s;
-                }
-            }
-        }
-    }
-    String::from("unknown")
+    // 用 chrono 直接取本地日期：Windows 上没有 GNU `date`（PowerShell 的 `date`
+    // 是 Get-Date 别名且不接受 `+%Y-%m-%d`），子进程方案会退化成 "unknown"。
+    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 /// [`MAIN`] 中 `# Skills` 段的名单占位符，由 [`Agent::with_skills`] 替换。

@@ -262,7 +262,25 @@ pub(super) fn pasted_text_needs_hint(text: &str) -> bool {
 /// 判断粘贴文本是否像文件路径（绝对路径或以 ~/ ./ 开头，单行）
 pub(super) fn looks_like_file_path(s: &str) -> bool {
     let s = s.trim();
-    !s.contains('\n') && (s.starts_with('/') || s.starts_with("~/") || s.starts_with("./"))
+    if s.contains('\n') {
+        return false;
+    }
+    s.starts_with('/')
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || s.starts_with("./")
+        || s.starts_with(".\\")
+        || has_windows_drive_prefix(s)
+}
+
+/// 识别 `C:\...` / `C:/...` / `\\server\share` 这类 Windows 绝对路径。
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || s.starts_with("\\\\")
 }
 
 /// 展开 ~/ 前缀并检查文件是否存在，仅当是普通文件时返回 Some
@@ -271,9 +289,8 @@ pub(super) fn try_resolve_path(s: &str) -> Option<std::path::PathBuf> {
     if !looks_like_file_path(s) {
         return None;
     }
-    let path = if let Some(rest) = s.strip_prefix("~/") {
-        let home = std::env::var("HOME").ok()?;
-        std::path::PathBuf::from(format!("{home}/{rest}"))
+    let path = if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        wyj_config::home_dir().ok()?.join(rest)
     } else {
         std::path::PathBuf::from(s)
     };
@@ -2390,5 +2407,15 @@ mod clipboard_paste_tests {
         assert_eq!(state.frame_rows.len(), 2);
         assert_eq!(state.frame_rows[0].text, "aaaaa");
         assert_eq!(state.frame_rows[1].text, "bbbbb");
+    }
+
+    #[test]
+    fn paste_path_detection_handles_windows_paths() {
+        assert!(looks_like_file_path(r"C:\Users\me\notes.txt"));
+        assert!(looks_like_file_path("C:/Users/me/notes.txt"));
+        assert!(looks_like_file_path(r"~\.wyj-code\config.toml"));
+        assert!(looks_like_file_path(r".\local.txt"));
+        assert!(looks_like_file_path(r"\\server\share\file.txt"));
+        assert!(!looks_like_file_path("note: not a path"));
     }
 }

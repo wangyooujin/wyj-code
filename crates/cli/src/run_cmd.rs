@@ -84,7 +84,7 @@ pub async fn execute(req: RunRequest<'_>) -> Result<()> {
     // 与 headless REPL 同一份注册表：内置命令 + skill（内置 / 全局 / 插件 / 项目级），
     // 内置命令后注册、覆盖同名 skill —— 两处必须一致，否则同一条命令在
     // 「会话里敲」和「命令行跑」会命中不同的实现。
-    let home_dir = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
+    let home_dir = wyj_config::home_dir_or_default();
     let disabled_skills = wyj_store::disabled_skill_names(cwd);
     let registry = standard_registry_with_skills(
         &home_dir,
