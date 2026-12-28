@@ -76,6 +76,11 @@ git clone https://github.com/wangyooujin/wyj-code.git
 cd wyj-code && ./build.sh install     # 需要 Rust 1.80+
 ```
 
+如果运行 `wyj-code.exe` 时 Windows 报 `was blocked by your organization's Device Guard policy`
+或 AppLocker 拦截，这是本机的应用控制策略（WDAC / Device Guard / AppLocker）禁止运行该
+未签名可执行文件，不是安装脚本或程序本身报错。需要由受管机器的 IT 管理员放行该程序，
+或改用未受此策略管理的个人设备 / 其他平台。
+
 ### 2. 配一个 Key
 
 推荐环境变量（优先级最高，且**永远不会被写回配置文件**，即使你在面板里保存过一次）：

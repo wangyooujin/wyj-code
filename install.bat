@@ -1,11 +1,11 @@
 @echo off
-chcp 65001 >nul
-setlocal enabledelayedexpansion
-REM wyj-code 一键安装脚本（Windows）
-REM 用法：在解压出的目录下双击运行，或在终端执行 install.bat
-REM
-REM 本文件按 UTF-8（无 BOM）+ CRLF 保存；第一行 chcp 65001 让 cmd.exe 正确解析
-REM 后续中文提示。带 BOM 会让第一个 @echo off 变成乱码命令而报错，不要加 BOM。
+setlocal
+
+REM wyj-code installer for Windows.
+REM Usage: double-click in the extracted folder, or run install.bat in a terminal.
+REM Keep this file pure ASCII + CRLF. Chinese UTF-8 text in a .bat breaks cmd.exe
+REM parsing on the default codepage (e.g. "'...' is not recognized" errors), even
+REM after chcp 65001.
 
 set "BINARY=wyj-code.exe"
 set "SRC=%~dp0%BINARY%"
@@ -13,39 +13,44 @@ set "DEST_DIR=%USERPROFILE%\.wyj-code\bin"
 set "DEST=%DEST_DIR%\%BINARY%"
 
 if not exist "%SRC%" (
-    echo 未找到 %SRC%，请确认 install.bat 与 %BINARY% 在同一目录下（解压是否完整？）
+    echo [ERROR] %SRC% not found. Make sure install.bat and %BINARY% are in the same folder.
     exit /b 1
 )
 
 if not exist "%DEST_DIR%" mkdir "%DEST_DIR%"
-if errorlevel 1 (
-    echo 创建安装目录失败：%DEST_DIR%
+if not exist "%DEST_DIR%" (
+    echo [ERROR] Failed to create install directory: %DEST_DIR%
     exit /b 1
 )
 
 copy /Y "%SRC%" "%DEST%" >nul
 if errorlevel 1 (
-    echo 安装失败：如果 wyj-code 正在运行，请先关闭它再重试
+    echo [ERROR] Failed to copy %BINARY%. Close any running wyj-code.exe and try again.
     exit /b 1
 )
 
-echo 已安装: %DEST%
+echo Installed: %DEST%
 "%DEST%" --version
-
-REM 通过 PowerShell 安全地追加到当前用户 PATH：
-REM setx 会把当前进程里系统+用户合并后的 PATH 整体回写成"用户级" PATH（越写越长），
-REM 且目标值超过 1024 字符会被静默截断，可能连别的软件的 PATH 项一起截没。
-REM 改用 .NET Environment 只读写用户级 PATH，且提前判重，做到幂等。
-REM 目标路径经环境变量传入 PowerShell，避免用户名/路径中的引号破坏内联命令。
-set "WYJ_BIN_DIR=%DEST_DIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$dest = $env:WYJ_BIN_DIR; $cur = [Environment]::GetEnvironmentVariable('Path','User'); if ([string]::IsNullOrEmpty($cur)) { $cur = '' }; $items = @($cur -split ';' | Where-Object { $_ -ne '' }); if ($items -notcontains $dest) { $new = ($items + $dest) -join ';'; [Environment]::SetEnvironmentVariable('Path', $new, 'User'); Write-Host ('已将 ' + $dest + ' 加入用户 PATH，重新打开终端后生效') } else { Write-Host 'PATH 已包含安装目录，跳过' }"
 if errorlevel 1 (
-    echo 更新用户 PATH 失败，请手动把 %DEST_DIR% 加入 PATH
+    echo [WARN] wyj-code.exe could not run.
+    echo        If Windows reports "Device Guard" or "AppLocker" policy blocking it,
+    echo        ask your IT administrator to allow this program on this machine.
+    exit /b 1
+)
+
+REM Append to the user PATH via PowerShell/.NET Environment instead of setx:
+REM setx rewrites the merged system+user PATH, can truncate at 1024 chars, and is
+REM not idempotent. Pass the path through an environment variable to avoid quote
+REM issues from usernames/paths.
+set "WYJ_BIN_DIR=%DEST_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$dest = $env:WYJ_BIN_DIR; $cur = [Environment]::GetEnvironmentVariable('Path','User'); if ([string]::IsNullOrEmpty($cur)) { $cur = '' }; $items = @($cur -split ';' | Where-Object { $_ -ne '' }); if ($items -notcontains $dest) { $new = ($items + $dest) -join ';'; [Environment]::SetEnvironmentVariable('Path', $new, 'User'); Write-Host ('Added ' + $dest + ' to the user PATH. Reopen the terminal to use wyj-code.') } else { Write-Host 'Install directory is already in user PATH.' }"
+if errorlevel 1 (
+    echo [WARN] Failed to update user PATH. Add %DEST_DIR% to PATH manually.
 )
 
 echo.
-echo 下一步：
-echo   setx WYJ_CODE_API_KEY sk-...          （或写入 %USERPROFILE%\.wyj-code\config.toml）
-echo   重新打开一个终端窗口，运行 wyj-code
+echo Next steps:
+echo   setx WYJ_CODE_API_KEY sk-...    (or write %USERPROFILE%\.wyj-code\config.toml)
+echo   Open a new terminal and run: wyj-code
 
 endlocal
