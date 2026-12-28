@@ -532,12 +532,19 @@ pub fn resolve_auto_model_config(
     // 2. 每轮工具数上限：实测并发 > 能力目录并发 > 主流支持并发厂商 > 保守单工具
     let max_tools_per_turn = if !resolution.capabilities.tool_calling.value {
         1
-    } else if resolution.capabilities.parallel_tool_calls.value {
-        DEFAULT_PARALLEL_MAX_TOOLS
-    } else if matches!(
-        identity.vendor.as_str(),
-        "anthropic" | "openai" | "deepseek" | "alibaba" | "zhipu" | "minimax" | "moonshot" | "volcengine"
-    ) {
+    } else if resolution.capabilities.parallel_tool_calls.value
+        || matches!(
+            identity.vendor.as_str(),
+            "anthropic"
+                | "openai"
+                | "deepseek"
+                | "alibaba"
+                | "zhipu"
+                | "minimax"
+                | "moonshot"
+                | "volcengine"
+        )
+    {
         DEFAULT_PARALLEL_MAX_TOOLS
     } else {
         1

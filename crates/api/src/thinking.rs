@@ -951,11 +951,10 @@ impl ThinkingAdapter for AnthropicCompatibleAdapter {
                     patch.thinking = Some(json!({"type": "disabled"}));
                 }
             }
-            Some(_) => {
-                if budget.is_none() {
-                    patch.ignored.push("thinking_switch");
-                }
+            Some(_) if budget.is_none() => {
+                patch.ignored.push("thinking_switch");
             }
+            Some(_) => {}
         }
         patch
     }
