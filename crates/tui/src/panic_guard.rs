@@ -76,12 +76,13 @@ fn is_tui_owner_thread() -> bool {
 fn restore_terminal_best_effort() {
     use crossterm::{
         cursor::Show,
-        event::{DisableMouseCapture, PopKeyboardEnhancementFlags},
+        event::PopKeyboardEnhancementFlags,
         execute,
+        style::Print,
         terminal::{disable_raw_mode, LeaveAlternateScreen},
     };
     let mut stdout = std::io::stdout();
-    // 与 run_tui 末尾清理顺序相反：键盘增强 → DisableMouseCapture → LeaveAlternateScreen,
+    // 与 run_tui 末尾清理顺序相反：键盘增强 → 关闭鼠标报告 → LeaveAlternateScreen,
     // 再排空 tty 队列 → disable_raw_mode → Show 光标。每一步都可能因为 TTY 已损坏或后台
     // 线程无 TTY 而失败,全部 best-effort 吞掉。
     //
@@ -90,7 +91,10 @@ fn restore_terminal_best_effort() {
     // Ctrl+C 不再产生 SIGINT，之后每次按键都变成 `CSI u` 序列被 zsh 当字符插入。
     // 没压过标志的终端会直接忽略 `CSI < u`。
     let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-    let _ = execute!(stdout, DisableMouseCapture);
+    let _ = execute!(
+        stdout,
+        Print(crate::app::terminal::DISABLE_MOUSE_REPORTING)
+    );
     let _ = execute!(stdout, LeaveAlternateScreen);
     // 仍处于 raw mode 时排空：canonical 模式下 ISIG 会让队列里残留的 0x03 反向 SIGINT 自己。
     if is_tui_owner_thread() {

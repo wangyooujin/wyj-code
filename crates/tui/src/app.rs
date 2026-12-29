@@ -8,9 +8,9 @@ use crate::theme::Theme;
 use anyhow::{Context, Result};
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyCode,
-        KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
-        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     style::{Print, ResetColor, SetForegroundColor},
@@ -2596,7 +2596,7 @@ mod profile_panel;
 mod settings_dialogs;
 mod skills_panel;
 mod sub_agent_view;
-mod terminal;
+pub(crate) mod terminal;
 mod tool_view;
 mod util;
 
@@ -3473,7 +3473,7 @@ pub async fn run_tui(
     // 顺序有讲究：先还原终端协议（pop Kitty 键盘增强标志），再排空这批在途按键事件，
     // 最后关 raw mode。排空必须夹在中间 —— pop 之前终端还在增强模式、随时可能再写新的
     // release 事件进来；关 raw mode 之后队列里残留的 0x03 又会给本进程发 SIGINT。
-    // 全程都在 alternate screen，退出时统一还原；再次发送 DisableMouseCapture
+    // 全程都在 alternate screen，退出时统一还原；再次发送关闭鼠标报告序列
     // 可防御外部组件或异常路径意外开启鼠标报告模式。
     let leave_result = leave_terminal_screen(terminal.backend_mut(), wheel_routing);
     crate::terminal_input::drain_pending_input();

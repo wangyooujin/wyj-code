@@ -92,19 +92,28 @@ pub(super) fn await_quit_key_release(wheel_routing: TerminalWheelRouting) {
 /// 每个事件重绘一帧，等于把 CPU 拖满。当前需求只有滚轮，没有悬停高亮。
 pub(super) const ENABLE_WHEEL_MOUSE_REPORTING: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 
-/// 按需开关鼠标报告。`false` 走 crossterm 的 `DisableMouseCapture`（幂等，
-/// 连 1003 一起关），保证从「开启」退回「关闭」时没有残留模式。
+/// 关闭鼠标上报（连同 1003 / 1015 一起复位，防御外部组件意外开启）。
+///
+/// 不走 crossterm 的 `DisableMouseCapture`：Windows 实现依赖
+/// `EnableMouseCapture` 先记下原始 console mode，而本应用刻意不用 crossterm 的
+/// `EnableMouseCapture`（只开 1000/1002/1006，不开 1003），直接调
+/// `DisableMouseCapture` 会在启动时返回 `Initial console modes not set`。
+pub(crate) const DISABLE_MOUSE_REPORTING: &str =
+    "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+
+/// 按需开关鼠标报告。两个分支都先写 ANSI 关闭序列（幂等，连 1003 / 1015
+/// 一起关），保证从「开启」退回「关闭」或重入时没有残留模式。
 pub(super) fn set_mouse_capture<W: Write>(writer: &mut W, enabled: bool) -> io::Result<()> {
     if enabled {
         // 先全部关一遍再按需打开：从编辑器返回等重入场景不会把 1003 之类的
         // 历史残留模式留在终端里。
         execute!(
             writer,
-            DisableMouseCapture,
+            Print(DISABLE_MOUSE_REPORTING),
             Print(ENABLE_WHEEL_MOUSE_REPORTING)
         )
     } else {
-        execute!(writer, DisableMouseCapture)
+        execute!(writer, Print(DISABLE_MOUSE_REPORTING))
     }
 }
 
@@ -148,7 +157,7 @@ pub(super) fn leave_terminal_screen<W: Write>(
     execute!(
         writer,
         LeaveAlternateScreen,
-        DisableMouseCapture,
+        Print(DISABLE_MOUSE_REPORTING),
         DisableBracketedPaste
     )
 }
