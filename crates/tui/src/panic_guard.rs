@@ -91,11 +91,11 @@ fn restore_terminal_best_effort() {
     // Ctrl+C 不再产生 SIGINT，之后每次按键都变成 `CSI u` 序列被 zsh 当字符插入。
     // 没压过标志的终端会直接忽略 `CSI < u`。
     let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-    let _ = execute!(
-        stdout,
-        Print(crate::app::terminal::DISABLE_MOUSE_REPORTING)
-    );
+    let _ = execute!(stdout, Print(crate::app::terminal::DISABLE_MOUSE_REPORTING));
     let _ = execute!(stdout, LeaveAlternateScreen);
+    // 先恢复控制台输入模式（Windows 的 VT 输入/鼠标输入位），必须在 disable_raw_mode
+    // 之前，否则会把已经还原掉的行输入/回显位又写回去。
+    crate::windows_input::force_leave();
     // 仍处于 raw mode 时排空：canonical 模式下 ISIG 会让队列里残留的 0x03 反向 SIGINT 自己。
     if is_tui_owner_thread() {
         crate::terminal_input::drain_pending_input();

@@ -864,8 +864,9 @@ impl SearchCfg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseMode {
-    /// 默认：按终端能力自动决定。只有 `TERM` 缺失、空串或 `dumb` 这类明确不支持
-    /// 鼠标上报的环境才关闭，其余一律开启。
+    /// 默认：按终端能力自动决定。Unix 下只有 `TERM` 缺失、空串或 `dumb` 才关闭；
+    /// Windows 终端（PowerShell / cmd / Windows Terminal）默认不设置 `TERM`，
+    /// 但支持 VT 鼠标上报，只有显式 `TERM=dumb` 才关闭。
     #[default]
     Auto,
     /// 强制开启：滚轮与拖选都进应用。
@@ -881,13 +882,30 @@ impl MouseMode {
         match self {
             Self::On => true,
             Self::Off => false,
-            Self::Auto => !matches!(term.map(str::trim), None | Some("") | Some("dumb")),
+            Self::Auto => Self::auto_enabled(term, false),
+        }
+    }
+
+    /// `auto` 的平台判定：Unix 终端靠 `TERM` 判断；Windows 的 PowerShell / cmd /
+    /// Windows Terminal 默认不设置 `TERM`，但都支持 VT 鼠标上报，只有显式
+    /// `TERM=dumb` 才关闭。
+    fn auto_enabled(term: Option<&str>, windows: bool) -> bool {
+        let term = term.map(str::trim);
+        if windows {
+            !matches!(term, Some("dumb"))
+        } else {
+            !matches!(term, None | Some("") | Some("dumb"))
         }
     }
 
     /// 按当前进程环境判定。
     pub fn detect(self) -> bool {
-        self.resolve(std::env::var("TERM").ok().as_deref())
+        let term = std::env::var("TERM").ok();
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::Auto => Self::auto_enabled(term.as_deref(), cfg!(windows)),
+        }
     }
 }
 
@@ -3042,6 +3060,11 @@ context_window = 200000
         // 明确不支持鼠标上报的环境关闭。
         assert!(!cfg.ui.mouse.resolve(Some("dumb")));
         assert!(!cfg.ui.mouse.resolve(None));
+        // Windows 终端默认不设置 TERM，但仍支持 VT 鼠标上报。
+        assert!(MouseMode::auto_enabled(None, true));
+        assert!(MouseMode::auto_enabled(Some(""), true));
+        assert!(MouseMode::auto_enabled(Some("xterm-256color"), true));
+        assert!(!MouseMode::auto_enabled(Some("dumb"), true));
     }
 
     /// 三态显式取值要能生效，且优先级高于自动检测。

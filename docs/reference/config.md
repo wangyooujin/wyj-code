@@ -264,8 +264,9 @@ todo_enabled = true            # 是否注册 TodoWrite。**默认开启**：写
 
 [ui]                            # TUI 展示区交互（v0.3.10+）
 mouse = "auto"                 # 鼠标报告（DEC 1000/1002/1006）策略，三态：
-                                #   "auto"（默认）按 TERM 自动判定——只有缺失、空串或
-                                #          dumb 这类明确不支持鼠标上报的环境才关闭；
+                                #   "auto"（默认）按 TERM 自动判定——Unix 下只有缺失、
+                                #          空串或 dumb 才关闭；Windows 下只有显式
+                                #          TERM=dumb 才关闭（Windows 终端不设 TERM）；
                                 #   "on"   强制开启；
                                 #   "off"  强制关闭，完全交还终端。
                                 # 为什么默认要开：alternate screen 里终端没有自己的滚动条，
@@ -386,7 +387,7 @@ forced_thinking_max_turns = 64   # **思考关不掉的端点**（reasoner / -r1
 todo_enabled = true              # 是否注册 TodoWrite（**默认开启**；双写面板 + progress.md）
 
 [ui]                             # TUI 展示区交互
-mouse = "auto"                   # 鼠标报告策略三态：auto（按 TERM 判定，默认）/ on / off。
+mouse = "auto"                   # 鼠标报告策略三态：auto（按 TERM/平台判定，默认）/ on / off。
                                  # 默认开的原因：alternate screen 里终端没有自己的滚动条，而
                                  # macOS Terminal.app 不支持 DEC 1007，不开捕获时滚轮完全没反应。
                                  # 开启后滚轮、拖选、双击选词、滚动条拖动全部由应用实现

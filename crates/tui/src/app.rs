@@ -3432,6 +3432,7 @@ pub async fn run_tui(
     let wheel_routing = TerminalWheelRouting::detect();
     let initial_mouse_capture = config.ui.resolved_mouse();
     enter_terminal_screen(&mut stdout, wheel_routing, initial_mouse_capture)?;
+    crate::windows_input::enter(initial_mouse_capture)?;
     // 标记已进入 alternate screen：panic hook 据此决定是否还原终端。
     // 见 `crates/tui/src/panic_guard.rs`。
     crate::panic_guard::mark_active();
@@ -3476,6 +3477,7 @@ pub async fn run_tui(
     // 全程都在 alternate screen，退出时统一还原；再次发送关闭鼠标报告序列
     // 可防御外部组件或异常路径意外开启鼠标报告模式。
     let leave_result = leave_terminal_screen(terminal.backend_mut(), wheel_routing);
+    crate::windows_input::leave();
     crate::terminal_input::drain_pending_input();
     disable_raw_mode()?;
     leave_result?;
@@ -3650,6 +3652,7 @@ async fn open_path_in_editor<B: ratatui::backend::Backend + std::io::Write>(
     }
 
     leave_terminal_screen(terminal.backend_mut(), wheel_routing)?;
+    crate::windows_input::leave();
     crate::terminal_input::drain_pending_input();
     disable_raw_mode()?;
 
@@ -3662,6 +3665,7 @@ async fn open_path_in_editor<B: ratatui::backend::Backend + std::io::Write>(
 
     enable_raw_mode()?;
     enter_terminal_screen(terminal.backend_mut(), wheel_routing, mouse_capture)?;
+    crate::windows_input::enter(mouse_capture)?;
     terminal.clear()?;
 
     match status {
@@ -5364,11 +5368,8 @@ mod wheel_batch_tests {
 }
 
 fn read_ready_terminal_event() -> io::Result<Option<Event>> {
-    if event::poll(Duration::ZERO)? {
-        event::read().map(Some)
-    } else {
-        Ok(None)
-    }
+    // Windows 走 VT 输入解析器（bracketed paste / 鼠标滚轮），其他平台仍是 crossterm。
+    crate::windows_input::read_ready_event()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6156,6 +6157,9 @@ async fn tui_main(
 
             match ev {
                 Event::Paste(pasted) => {
+                    // Windows 剪贴板 / Windows Terminal 粘贴以 CR 分行，统一成 LF，
+                    // 否则输入框会把 \r 当作不可见字符丢掉、整段挤成一行。
+                    let pasted = crate::app::clipboard::normalize_pasted_newlines(pasted);
                     // /mcp /skills /plugins 面板借用主输入框做配置输入时（见
                     // `InputOwner`），粘贴内容应进借用态草稿，而不是穿透到聊天
                     // 输入框触发图片/文件/文字判定——此前这三个面板完全没有拦截
@@ -6186,10 +6190,20 @@ async fn tui_main(
                     // 这里只额外探测「同一剪贴板里是不是文件」——**不**碰图片：文本
                     // 已经拿到了，让 `get_image()` 顶掉它正是文件被误判成 `[Image #n]`
                     // 的那条路（macOS Finder 复制的文件带 TIFF 图标预览）。
-                    let paste = read_clipboard_files().unwrap_or(ClipboardPaste::Text(pasted));
-                    state.paste_hint = apply_clipboard_paste(&mut state, &mut input, paste);
-                    update_slash_completions(&mut state, &input, &cmd_registry);
-                    update_file_completions(&mut state, &input, &cwd);
+                    //
+                    // 空 paste 是 Windows Terminal 的约定：剪贴板只有图片/文件时
+                    // 它不会产生文本，但仍发一对空的 bracketed paste 表示「粘贴了」。
+                    // 只有这时才回读系统剪贴板，顺着 文件→文本→图片 拿附件。
+                    let paste = if pasted.is_empty() {
+                        read_system_clipboard()
+                    } else {
+                        Some(read_clipboard_files().unwrap_or(ClipboardPaste::Text(pasted)))
+                    };
+                    if let Some(paste) = paste {
+                        state.paste_hint = apply_clipboard_paste(&mut state, &mut input, paste);
+                        update_slash_completions(&mut state, &input, &cmd_registry);
+                        update_file_completions(&mut state, &input, &cwd);
+                    }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left)

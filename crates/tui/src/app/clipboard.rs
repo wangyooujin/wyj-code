@@ -166,7 +166,7 @@ pub(super) fn read_system_clipboard() -> Option<ClipboardPaste> {
     // 2) 纯文本
     if let Ok(text) = clipboard.get_text() {
         if !text.is_empty() {
-            return Some(ClipboardPaste::Text(text));
+            return Some(ClipboardPaste::Text(normalize_pasted_newlines(text)));
         }
     }
 
@@ -200,7 +200,11 @@ pub(super) fn read_clipboard_text() -> Option<String> {
         return forced;
     }
     let mut clipboard = arboard::Clipboard::new().ok()?;
-    clipboard.get_text().ok().filter(|text| !text.is_empty())
+    clipboard
+        .get_text()
+        .ok()
+        .filter(|text| !text.is_empty())
+        .map(normalize_pasted_newlines)
 }
 
 // `None` = 未注入（读真实剪贴板）；`Some(x)` = 钉死为 `x`（`Some(None)`
@@ -218,6 +222,27 @@ pub(super) fn with_clipboard_text_override<R>(text: Option<&str>, f: impl FnOnce
     let out = f();
     TEST_CLIPBOARD_TEXT.with(|slot| *slot.borrow_mut() = None);
     out
+}
+
+/// 写入系统剪贴板的换行：Windows 的 `CF_UNICODETEXT` 约定使用 CRLF，
+/// 其他平台保持 LF。只影响写盘格式，提示里的字符统计仍用原文本。
+pub(super) fn clipboard_text_for_write(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    }
+}
+
+/// 统一粘贴文本的换行：Windows 剪贴板与 Windows Terminal 的 bracketed paste
+/// 用 CR（或 CRLF）分行，而 `InputBox::insert_text` 只认 LF，残留的 `\r`
+/// 会被当作不可见字符丢掉，导致整段多行文本挤成一行。
+pub(super) fn normalize_pasted_newlines(text: String) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text
+    }
 }
 
 pub(super) fn is_clipboard_paste_key(key: KeyEvent) -> bool {
@@ -259,9 +284,19 @@ pub(super) fn pasted_text_needs_hint(text: &str) -> bool {
     text.contains('\n')
 }
 
+/// 去掉成对双引号：Windows Terminal 把带空格的文件路径作为输入文本送出时
+/// 会按命令行风格加引号；Windows 文件名本身不合法携带 `"`，剥掉是安全的。
+fn strip_matching_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed)
+}
+
 /// 判断粘贴文本是否像文件路径（绝对路径或以 ~/ ./ 开头，单行）
 pub(super) fn looks_like_file_path(s: &str) -> bool {
-    let s = s.trim();
+    let s = strip_matching_quotes(s);
     if s.contains('\n') {
         return false;
     }
@@ -285,7 +320,7 @@ fn has_windows_drive_prefix(s: &str) -> bool {
 
 /// 展开 ~/ 前缀并检查文件是否存在，仅当是普通文件时返回 Some
 pub(super) fn try_resolve_path(s: &str) -> Option<std::path::PathBuf> {
-    let s = s.trim();
+    let s = strip_matching_quotes(s);
     if !looks_like_file_path(s) {
         return None;
     }
@@ -685,6 +720,7 @@ pub(super) fn apply_clipboard_paste(
         }
         ClipboardPaste::Files(files) => attach_files(state, input, &files),
         ClipboardPaste::Text(pasted) => {
+            let pasted = normalize_pasted_newlines(pasted);
             if let Some(path) = try_resolve_path(pasted.trim()) {
                 return attach_files(state, input, std::slice::from_ref(&path));
             }
@@ -2410,12 +2446,23 @@ mod clipboard_paste_tests {
     }
 
     #[test]
+    fn windows_paste_newlines_are_normalized() {
+        assert_eq!(normalize_pasted_newlines("a\rb".to_string()), "a\nb");
+        assert_eq!(
+            normalize_pasted_newlines("a\r\nb\rc".to_string()),
+            "a\nb\nc"
+        );
+        assert_eq!(normalize_pasted_newlines("plain".to_string()), "plain");
+    }
+
+    #[test]
     fn paste_path_detection_handles_windows_paths() {
         assert!(looks_like_file_path(r"C:\Users\me\notes.txt"));
         assert!(looks_like_file_path("C:/Users/me/notes.txt"));
         assert!(looks_like_file_path(r"~\.wyj-code\config.toml"));
         assert!(looks_like_file_path(r".\local.txt"));
         assert!(looks_like_file_path(r"\\server\share\file.txt"));
+        assert!(looks_like_file_path(r#""C:\Users\me\my notes.txt""#));
         assert!(!looks_like_file_path("note: not a path"));
     }
 }

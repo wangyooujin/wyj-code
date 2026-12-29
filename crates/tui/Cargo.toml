@@ -33,6 +33,10 @@ unicode-width.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 
+# Windows 终端输入：VT 输入模式 + 自行解析 ReadConsoleW 字符流。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 # 仅测试用：构造注册表技能包 zip 夹具，验证安装后的 lockfile 记账与目录清理

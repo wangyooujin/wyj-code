@@ -11,6 +11,7 @@ pub mod render;
 pub mod terminal_input;
 pub mod theme;
 pub mod welcome;
+mod windows_input;
 
 #[cfg(test)]
 mod golden_tests;

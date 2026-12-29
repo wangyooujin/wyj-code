@@ -171,7 +171,8 @@ impl AppState {
             self.selection = None;
             return;
         }
-        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.clone())) {
+        let clipboard_text = super::clipboard::clipboard_text_for_write(&text);
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(clipboard_text)) {
             Ok(()) => {
                 self.selection_notice = Some((
                     wyj_i18n::tr_fmt(

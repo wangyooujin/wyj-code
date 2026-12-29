@@ -113,6 +113,7 @@ fn production_source(file: &str) -> String {
         "app/skills_panel.rs" => include_str!("app/skills_panel.rs"),
         "app/sub_agent_view.rs" => include_str!("app/sub_agent_view.rs"),
         "app/terminal.rs" => include_str!("app/terminal.rs"),
+        "windows_input.rs" => include_str!("windows_input.rs"),
         "app/tool_view.rs" => include_str!("app/tool_view.rs"),
         "app/util.rs" => include_str!("app/util.rs"),
         other => panic!("未登记的待扫描文件 `{other}`"),
@@ -184,6 +185,7 @@ fn no_hardcoded_colors_outside_theme() {
             production_source("app/sub_agent_view.rs"),
         ),
         ("app/terminal.rs", production_source("app/terminal.rs")),
+        ("windows_input.rs", production_source("windows_input.rs")),
         ("app/tool_view.rs", production_source("app/tool_view.rs")),
         ("app/util.rs", production_source("app/util.rs")),
     ];
